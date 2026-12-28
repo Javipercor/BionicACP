@@ -330,6 +330,40 @@ fn lines(nodes: &[Node]) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+fn clean_tab_title(name: &str) -> String {
+    let mut s = name.trim();
+    for suffix in ["Requiere una acción", "Needs action"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.trim();
+        }
+    }
+    s.to_owned()
+}
+fn active_tab(nodes: &[Node]) -> Option<String> {
+    nodes
+        .iter()
+        .find(|n| n.role == PAGE_TAB && n.has(SELECTED) && !n.name.trim().is_empty())
+        .map(|n| clean_tab_title(&n.name))
+        .filter(|s| !s.is_empty())
+}
+fn find_chat_control(nodes: &[Node], title: &str) -> Option<usize> {
+    let wanted = norm(title);
+    if wanted.is_empty() {
+        return None;
+    }
+    if let Some(i) = nodes.iter().position(|n| {
+        n.role == PAGE_TAB && n.has(ENABLED) && norm(&clean_tab_title(&n.name)) == wanted
+    }) {
+        return Some(i);
+    }
+    let select_en = format!("select session {wanted}");
+    let select_es = format!("seleccionar sesión {wanted}");
+    nodes.iter().position(|n| {
+        n.role == BUTTON
+            && n.has(ENABLED)
+            && matches!(norm(&n.name).as_str(), s if s == select_en || s == select_es)
+    })
+}
 fn same_chat(nodes: &[Node], chat: &Chat) -> Result<()> {
     if let Some(tag) = &chat.tag {
         ensure!(
@@ -338,6 +372,45 @@ fn same_chat(nodes: &[Node], chat: &Chat) -> Result<()> {
         )
     }
     Ok(())
+}
+fn ensure_chat(pid: u32, nodes: Vec<Node>, chat: &Chat) -> Result<Vec<Node>> {
+    if same_chat(&nodes, chat).is_ok() {
+        return Ok(nodes);
+    }
+    if let Some(title) = &chat.title {
+        if let Some(idx) = find_chat_control(&nodes, title) {
+            nodes[idx].click(pid)?;
+            wait(600);
+            let switched = tree(pid)?;
+            if same_chat(&switched, chat).is_ok() {
+                return Ok(switched);
+            }
+        }
+    }
+    same_chat(&nodes, chat)?;
+    Ok(nodes)
+}
+fn abort_turn(pid: u32) {
+    if let Ok(nodes) = tree(pid) {
+        if let Ok(Some(dialog)) = permission_dialog(&nodes) {
+            let _ = nodes[dialog.cancel].click(pid);
+            wait(300);
+        }
+    }
+    if let Ok(nodes) = tree(pid) {
+        if let Some(btn) = nodes.iter().find(|n| {
+            n.role == BUTTON
+                && n.has(SHOW)
+                && n.has(ENABLED)
+                && matches!(
+                    norm(&n.name).as_str(),
+                    "interrupt" | "interrumpir" | "stop" | "detener"
+                )
+        }) {
+            let _ = btn.click(pid);
+            wait(300);
+        }
+    }
 }
 fn last_tag(s: &str) -> Option<&str> {
     s.rsplit("BEGIN")
@@ -585,9 +658,8 @@ impl Agent for Desktop {
             Ok(())
         };
         check_cancel()?;
-        let t = tree(pid)?;
+        let t = ensure_chat(pid, tree(pid)?, chat)?;
         check_dialog(&t)?;
-        same_chat(&t, chat)?;
         if chat.new {
             if editor(&t).is_ok() {
                 clean_editor(&t)?;
@@ -613,6 +685,8 @@ impl Agent for Desktop {
             wait(1100);
             clean_editor(&tree(pid)?)?;
             chat.new = false;
+            chat.tag = None;
+            chat.title = None;
         }
         self.choose(pid, &chat.model)?;
         check_cancel()?;
@@ -656,11 +730,16 @@ impl Agent for Desktop {
         same_chat(&t, chat)?;
         check_cancel()?;
         btn.click(pid)?;
-        chat.tag = Some(tag.clone());
         // A Bionic turn can include long-running tools. Leave cancellation to the client.
         loop {
             wait(490);
-            check_cancel()?;
+            if cancel.load(Ordering::Acquire) {
+                abort_turn(pid);
+                if chat.tag.is_none() {
+                    chat.new = true;
+                }
+                bail!("Cancelled");
+            }
             let snapshot = tree(pid)?;
             check_dialog(&snapshot)?;
             if let Some(dialog) = permission_dialog(&snapshot)? {
@@ -682,8 +761,10 @@ impl Agent for Desktop {
                 current[target.unwrap_or(shown.cancel)].click(pid)?;
                 wait(500);
                 if target.is_none() {
-                    chat.tag = None;
-                    chat.new = true;
+                    abort_turn(pid);
+                    if chat.tag.is_none() {
+                        chat.new = true;
+                    }
                     bail!(
                         "Bionic permission request was not approved or expired. Start a new chat to retry."
                     );
@@ -697,10 +778,13 @@ impl Agent for Desktop {
             }
             let text = lines(&snapshot);
             if let Some(fallback) = extract(&text, &tag) {
-                if let Some(markdown) = copy_marked(pid, &tag, cancel) {
-                    return Ok(markdown);
-                }
-                return Ok(fallback);
+                let out = copy_marked(pid, &tag, cancel).unwrap_or(fallback);
+                chat.tag = Some(tag);
+                chat.title = tree(pid)
+                    .ok()
+                    .and_then(|n| active_tab(&n))
+                    .or_else(|| active_tab(&snapshot));
+                return Ok(out);
             }
         }
     }
@@ -781,5 +865,8 @@ mod tests {
         assert!(is_copy_button(BUTTON, "Copiar", true));
         assert!(!is_copy_button(BUTTON, "Copy", false));
         assert!(!is_copy_button(BUTTON, "Copy URL", true));
+        assert_eq!(clean_tab_title("Saludo Requiere una acción"), "Saludo");
+        assert_eq!(clean_tab_title("Demo Needs action"), "Demo");
+        assert_eq!(clean_tab_title("Plain title"), "Plain title");
     }
 }

@@ -418,6 +418,7 @@ pub fn run(args: Args) -> Result<()> {
         model,
         new: !args.current,
         tag: None,
+        title: None,
     };
     let cmd = args.cmd.unwrap_or(Cmd::Acp);
     match cmd {

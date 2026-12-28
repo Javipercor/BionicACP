@@ -77,6 +77,7 @@ pub fn wait(ms: u64) {
         sleep(Duration::from_millis(12))
     }
 }
+pub const PAGE_TAB: i32 = 37;
 pub const PANEL: i32 = 39;
 pub const SECTION: i32 = 85;
 pub const ENTRY: i32 = 79;
@@ -86,6 +87,7 @@ pub const EDIT: i32 = 7;
 pub const ENABLED: i32 = 8;
 pub const EXPANDED: i32 = 10;
 pub const FOCUSED: i32 = 12;
+pub const SELECTED: i32 = 23;
 pub const SHOW: i32 = 25;
 pub const BUTTON: i32 = 43;
 pub const COMBO: i32 = 11;

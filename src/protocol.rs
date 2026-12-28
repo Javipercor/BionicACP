@@ -42,6 +42,7 @@ pub struct Chat {
     pub model: String,
     pub new: bool,
     pub tag: Option<String>,
+    pub title: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionOption {
@@ -349,6 +350,7 @@ mod mock_acp {
                     model: "test".into(),
                     new: true,
                     tag: None,
+                    title: None,
                 },
             )
             .unwrap();
