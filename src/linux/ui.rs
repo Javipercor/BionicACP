@@ -546,6 +546,8 @@ fn is_placeholder_title(title: &str) -> bool {
         norm(title).as_str(),
         "new chat"
             | "nuevo chat"
+            | "new tab"
+            | "nueva pestaña"
             | "new session"
             | "nueva sesión"
             | "unnamed session"
@@ -563,23 +565,64 @@ fn fingerprint(s: &str) -> Option<String> {
     let fp = fp.trim().to_owned();
     (!fp.is_empty()).then_some(fp)
 }
-fn find_chat_control(nodes: &[Node], title: &str) -> Option<usize> {
+fn matching_chat_tabs(nodes: &[Node], title: &str) -> Vec<usize> {
     let wanted = norm(title);
     if wanted.is_empty() {
-        return None;
+        return vec![];
     }
-    if let Some(i) = nodes.iter().position(|n| {
-        n.role == PAGE_TAB && n.has(ENABLED) && norm(&clean_tab_title(&n.name)) == wanted
-    }) {
-        return Some(i);
+    nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            n.role == PAGE_TAB && n.has(ENABLED) && norm(&clean_tab_title(&n.name)) == wanted
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+fn matching_sidebar_sessions(nodes: &[Node], title: &str) -> Vec<usize> {
+    let wanted = norm(title);
+    if wanted.is_empty() {
+        return vec![];
     }
     let select_en = format!("select session {wanted}");
     let select_es = format!("seleccionar sesión {wanted}");
-    nodes.iter().position(|n| {
-        n.role == BUTTON
-            && n.has(ENABLED)
-            && matches!(norm(&n.name).as_str(), s if s == select_en || s == select_es)
-    })
+    nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            n.role == BUTTON
+                && n.has(ENABLED)
+                && matches!(norm(&n.name).as_str(), s if s == select_en || s == select_es)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+fn find_chat_control(nodes: &[Node], title: &str) -> Option<usize> {
+    matching_chat_tabs(nodes, title)
+        .into_iter()
+        .last()
+        .or_else(|| matching_sidebar_sessions(nodes, title).into_iter().next())
+}
+fn tab_matches_title(active: Option<&str>, title: &str) -> bool {
+    active.is_some_and(|a| norm(a) == norm(title))
+}
+fn is_earlier_content_button(role: i32, name: &str, enabled: bool) -> bool {
+    role == BUTTON
+        && enabled
+        && matches!(
+            norm(name).as_str(),
+            "load earlier content"
+                | "load previous content"
+                | "load earlier messages"
+                | "load previous messages"
+                | "cargar contenido anterior"
+                | "cargar mensajes anteriores"
+        )
+}
+fn has_earlier_content(nodes: &[Node]) -> bool {
+    nodes
+        .iter()
+        .any(|n| is_earlier_content_button(n.role, &n.name, n.has(ENABLED)))
 }
 fn same_chat(nodes: &[Node], chat: &Chat) -> Result<()> {
     if let Some(fp) = &chat.tag {
@@ -589,7 +632,7 @@ fn same_chat(nodes: &[Node], chat: &Chat) -> Result<()> {
                 && find_chat_control(nodes, title).is_some()
             {
                 ensure!(
-                    active_tab(nodes).as_deref() == Some(title.as_str()),
+                    tab_matches_title(active_tab(nodes).as_deref(), title),
                     "Active chat does not match the session or the previous response is not visible yet"
                 );
             }
@@ -601,27 +644,151 @@ fn same_chat(nodes: &[Node], chat: &Chat) -> Result<()> {
     } else if let Some(title) = &chat.title {
         if !is_placeholder_title(title) {
             ensure!(
-                active_tab(nodes).as_deref() == Some(title.as_str()),
+                tab_matches_title(active_tab(nodes).as_deref(), title),
                 "Active chat does not match the session or the previous response is not visible yet"
             );
         }
     }
     Ok(())
 }
-fn ensure_chat(pid: u32, nodes: Vec<Node>, chat: &Chat) -> Result<Vec<Node>> {
+fn refresh_visible_chat_tag(nodes: &[Node], chat: &mut Chat) {
+    let last_article = assistant_articles(nodes)
+        .into_iter()
+        .last()
+        .or_else(|| user_articles(nodes).into_iter().last());
+    if let Some(idx) = last_article {
+        let sub = &nodes[idx + 1..nodes[idx].end];
+        if let Some(fp) = fingerprint(&lines(sub)) {
+            chat.tag = Some(fp);
+        }
+    }
+    if let Some(title) = real_tab_title(nodes) {
+        chat.title = Some(title);
+    }
+}
+fn ensure_chat(pid: u32, nodes: Vec<Node>, chat: &mut Chat) -> Result<Vec<Node>> {
     if same_chat(&nodes, chat).is_ok() {
         return Ok(nodes);
     }
-    if let Some(title) = &chat.title {
-        if let Some(idx) = find_chat_control(&nodes, title) {
-            nodes[idx].click(pid)?;
+    let Some(title) = chat
+        .title
+        .as_deref()
+        .filter(|t| !is_placeholder_title(t))
+        .map(str::to_owned)
+    else {
+        same_chat(&nodes, chat)?;
+        return Ok(nodes);
+    };
+
+    let tabs = matching_chat_tabs(&nodes, &title);
+    let selected_tab_pos = tabs.iter().position(|&idx| nodes[idx].has(SELECTED));
+    let mut paginated_matches = vec![];
+    if let Some(pos) = selected_tab_pos {
+        if has_earlier_content(&nodes) {
+            paginated_matches.push(pos);
+        }
+    }
+
+    // Try all matching open tabs, newest (rightmost) first, so duplicate titles resolve accurately.
+    for rev_pos in (0..tabs.len()).rev() {
+        if selected_tab_pos == Some(rev_pos) {
+            continue;
+        }
+        let cur = tree(pid)?;
+        let cur_tabs = matching_chat_tabs(&cur, &title);
+        let Some(&idx) = cur_tabs.get(rev_pos) else {
+            continue;
+        };
+        cur[idx].click(pid)?;
+        wait(600);
+        let switched = tree(pid)?;
+        if same_chat(&switched, chat).is_ok() {
+            return Ok(switched);
+        }
+        if has_earlier_content(&switched) && !paginated_matches.contains(&rev_pos) {
+            paginated_matches.push(rev_pos);
+        }
+    }
+
+    // If no open tab matched by title (e.g. tab was closed), try sidebar session items.
+    if tabs.is_empty() {
+        let side = matching_sidebar_sessions(&nodes, &title);
+        let mut side_paginated = vec![];
+        for pos in 0..side.len() {
+            let cur = tree(pid)?;
+            let cur_side = matching_sidebar_sessions(&cur, &title);
+            let Some(&idx) = cur_side.get(pos) else {
+                continue;
+            };
+            cur[idx].click(pid)?;
             wait(600);
             let switched = tree(pid)?;
             if same_chat(&switched, chat).is_ok() {
                 return Ok(switched);
             }
+            if chat.tag.is_some()
+                && tab_matches_title(active_tab(&switched).as_deref(), &title)
+                && has_earlier_content(&switched)
+            {
+                side_paginated.push(pos);
+            }
+        }
+        if chat.tag.is_some() && side_paginated.len() == 1 {
+            let target_pos = side_paginated[0];
+            let cur = tree(pid)?;
+            let cur_side = matching_sidebar_sessions(&cur, &title);
+            if let Some(&idx) = cur_side.get(target_pos) {
+                cur[idx].click(pid)?;
+                wait(600);
+                let switched = tree(pid)?;
+                if tab_matches_title(active_tab(&switched).as_deref(), &title)
+                    && has_earlier_content(&switched)
+                {
+                    refresh_visible_chat_tag(&switched, chat);
+                    if same_chat(&switched, chat).is_ok() {
+                        return Ok(switched);
+                    }
+                }
+            }
         }
     }
+
+    // When Bionic paginates older messages behind "Load earlier content", chat.tag may be off-DOM.
+    // Recover only if a unique matching open tab has paginated history.
+    if chat.tag.is_some() && paginated_matches.len() == 1 {
+        let target_pos = paginated_matches[0];
+        let cur = tree(pid)?;
+        let cur_tabs = matching_chat_tabs(&cur, &title);
+        if let Some(&idx) = cur_tabs.get(target_pos) {
+            if !cur[idx].has(SELECTED) {
+                cur[idx].click(pid)?;
+                wait(600);
+            }
+            let switched = tree(pid)?;
+            if tab_matches_title(active_tab(&switched).as_deref(), &title)
+                && has_earlier_content(&switched)
+            {
+                refresh_visible_chat_tag(&switched, chat);
+                if same_chat(&switched, chat).is_ok() {
+                    return Ok(switched);
+                }
+            }
+        }
+    }
+
+    // Leave Bionic on the originally selected matching tab if recovery failed.
+    if let Some(orig_pos) = selected_tab_pos {
+        if let Ok(cur) = tree(pid) {
+            let cur_tabs = matching_chat_tabs(&cur, &title);
+            if let Some(&idx) = cur_tabs.get(orig_pos) {
+                if !cur[idx].has(SELECTED) {
+                    let _ = cur[idx].click(pid);
+                    wait(400);
+                }
+            }
+        }
+    }
+
     same_chat(&nodes, chat)?;
     Ok(nodes)
 }
@@ -651,11 +818,35 @@ fn abort_turn(pid: u32) {
         }
     }
 }
+fn abort_and_sync_chat(pid: u32, chat: &mut Chat) {
+    abort_turn(pid);
+    if chat.tag.is_none() {
+        chat.new = true;
+        return;
+    }
+    if let Ok(after) = tree(pid) {
+        let title_ok = chat
+            .title
+            .as_deref()
+            .filter(|t| !is_placeholder_title(t))
+            .is_none_or(|t| tab_matches_title(active_tab(&after).as_deref(), t));
+        if title_ok && !assistant_articles(&after).is_empty() {
+            refresh_visible_chat_tag(&after, chat);
+        }
+    }
+}
 fn is_assistant_article(role: i32, name: &str) -> bool {
     role == ARTICLE
         && matches!(
             norm(name).as_str(),
             "bionic said" | "mensaje de bionic" | "bionic message"
+        )
+}
+fn is_user_article(role: i32, name: &str) -> bool {
+    role == ARTICLE
+        && matches!(
+            norm(name).as_str(),
+            "you said" | "tu mensaje" | "user message" | "mensaje del usuario" | "dijiste"
         )
 }
 fn is_copy_button(role: i32, name: &str, enabled: bool) -> bool {
@@ -664,6 +855,9 @@ fn is_copy_button(role: i32, name: &str, enabled: bool) -> bool {
 fn is_fork_button(role: i32, name: &str) -> bool {
     role == BUTTON && matches!(norm(name).as_str(), "fork" | "crear una rama")
 }
+fn is_retry_button(role: i32, name: &str, showing: bool, enabled: bool) -> bool {
+    role == BUTTON && showing && enabled && matches!(norm(name).as_str(), "retry" | "reintentar")
+}
 fn assistant_articles(nodes: &[Node]) -> Vec<usize> {
     nodes
         .iter()
@@ -671,6 +865,114 @@ fn assistant_articles(nodes: &[Node]) -> Vec<usize> {
         .filter(|(_, n)| is_assistant_article(n.role, &n.name))
         .map(|(i, _)| i)
         .collect()
+}
+fn user_articles(nodes: &[Node]) -> Vec<usize> {
+    nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| is_user_article(n.role, &n.name))
+        .map(|(i, _)| i)
+        .collect()
+}
+fn turn_assistant_indices(articles: &[(usize, bool)], before_assistants: usize) -> Vec<usize> {
+    let last_user = articles
+        .iter()
+        .rev()
+        .find(|(_, is_assistant)| !*is_assistant)
+        .map(|(idx, _)| *idx);
+    let assistants: Vec<usize> = articles
+        .iter()
+        .filter(|(_, is_assistant)| *is_assistant)
+        .map(|(idx, _)| *idx)
+        .collect();
+    if let Some(u) = last_user {
+        return assistants.into_iter().filter(|&idx| idx > u).collect();
+    }
+    if assistants.len() > before_assistants {
+        return assistants[before_assistants..].to_vec();
+    }
+    assistants.last().copied().into_iter().collect()
+}
+fn turn_assistant_articles(nodes: &[Node], before_assistants: usize) -> Vec<usize> {
+    let articles: Vec<(usize, bool)> = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| {
+            if is_assistant_article(n.role, &n.name) {
+                Some((i, true))
+            } else if is_user_article(n.role, &n.name) {
+                Some((i, false))
+            } else {
+                None
+            }
+        })
+        .collect();
+    turn_assistant_indices(&articles, before_assistants)
+}
+fn article_signature(nodes: &[Node], idx: usize) -> String {
+    let sub = &nodes[idx + 1..nodes[idx].end];
+    let mut parts = vec![lines(sub)];
+    for n in sub {
+        if matches!(n.role, BUTTON | TOGGLE) && !n.name.trim().is_empty() {
+            parts.push(n.name.trim().to_owned());
+        }
+    }
+    norm(&parts.join("\n"))
+}
+fn turn_timeline(nodes: &[Node]) -> Vec<(bool, String)> {
+    nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| {
+            if is_assistant_article(n.role, &n.name) {
+                Some((true, article_signature(nodes, i)))
+            } else if is_user_article(n.role, &n.name) {
+                Some((false, article_signature(nodes, i)))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+fn has_turn_progressed(
+    before: &[(bool, String)],
+    current: &[(bool, String)],
+    running: bool,
+    last_unforkable: bool,
+    has_user_waiting: bool,
+) -> bool {
+    current != before || last_unforkable || (running && has_user_waiting)
+}
+fn format_stopped_turn_detail(has_retry: bool, detail: &str) -> Option<String> {
+    if !has_retry {
+        return None;
+    }
+    let low = norm(detail);
+    if low.contains("retrying") || low.contains("reintentando") {
+        return None;
+    }
+    let summary = detail.trim();
+    if summary.is_empty() {
+        Some("Bionic stopped before producing a response. Retry the turn.".into())
+    } else {
+        let clipped: String = summary.chars().take(240).collect();
+        Some(format!(
+            "Bionic stopped before producing a response: {clipped}"
+        ))
+    }
+}
+fn stopped_turn_error(nodes: &[Node]) -> Option<String> {
+    let last_user = user_articles(nodes).into_iter().last()?;
+    let start = nodes[last_user].end;
+    let end = editor(nodes).unwrap_or(nodes.len());
+    if end <= start {
+        return None;
+    }
+    let tail = &nodes[start..end];
+    let has_retry = tail
+        .iter()
+        .any(|n| is_retry_button(n.role, &n.name, n.has(SHOW), n.has(ENABLED)));
+    format_stopped_turn_detail(has_retry, &visible_text(tail))
 }
 fn article_footer_copy(nodes: &[Node], idx: usize) -> Option<usize> {
     let sub = &nodes[idx + 1..nodes[idx].end];
@@ -919,8 +1221,18 @@ impl Agent for Desktop {
                 "New chat",
             )?;
             new.click(pid)?;
-            wait(1100);
-            clean_editor(&tree(pid)?)?;
+            let until = Instant::now() + Duration::from_secs(6);
+            loop {
+                wait(350);
+                let fresh = tree(pid)?;
+                if clean_editor(&fresh).is_ok() {
+                    break;
+                }
+                if Instant::now() >= until {
+                    clean_editor(&fresh)?;
+                    break;
+                }
+            }
             chat.new = false;
             chat.tag = None;
             chat.title = None;
@@ -972,30 +1284,28 @@ impl Agent for Desktop {
         }
         same_chat(&t, chat)?;
         check_cancel()?;
+        let before_timeline = turn_timeline(&t);
         let before_articles = assistant_articles(&t).len();
         btn.click(pid)?;
         // A Bionic turn can include long-running tools. Leave cancellation to the client.
-        let mut stable: Option<(usize, usize, u8)> = None;
+        let mut saw_new_turn = false;
+        let mut stable: Option<(usize, usize, String, u8)> = None;
+        let mut stopped_polls: u8 = 0;
         loop {
-            wait(490);
+            wait(if saw_new_turn { 490 } else { 180 });
             if cancel.load(Ordering::Acquire) {
-                abort_turn(pid);
-                if chat.tag.is_none() {
-                    chat.new = true;
-                }
+                abort_and_sync_chat(pid, chat);
                 bail!("Cancelled");
             }
             let snapshot = tree(pid)?;
             check_dialog(&snapshot)?;
             if let Some(dialog) = permission_dialog(&snapshot, chat.cwd.as_deref())? {
                 stable = None;
+                stopped_polls = 0;
                 if let Some(reason) = dialog.blocked {
                     let _ = snapshot[dialog.cancel].click(pid);
                     wait(400);
-                    abort_turn(pid);
-                    if chat.tag.is_none() {
-                        chat.new = true;
-                    }
+                    abort_and_sync_chat(pid, chat);
                     bail!("{reason}");
                 }
                 let choice = permission(dialog.request.clone());
@@ -1017,10 +1327,7 @@ impl Agent for Desktop {
                 current[target.unwrap_or(shown.cancel)].click(pid)?;
                 wait(500);
                 if target.is_none() {
-                    abort_turn(pid);
-                    if chat.tag.is_none() {
-                        chat.new = true;
-                    }
+                    abort_and_sync_chat(pid, chat);
                     bail!(
                         "Bionic permission request was not approved or expired. Start a new chat to retry."
                     );
@@ -1032,25 +1339,50 @@ impl Agent for Desktop {
                 );
                 continue;
             }
-            let articles = assistant_articles(&snapshot);
-            let ready = !is_running(&snapshot)
+            let running = is_running(&snapshot);
+            let timeline = turn_timeline(&snapshot);
+            let turn_articles = turn_assistant_articles(&snapshot, before_articles);
+            let last_unforkable = turn_articles
+                .last()
+                .is_some_and(|&idx| article_footer_copy(&snapshot, idx).is_none());
+            let has_user_waiting = !user_articles(&snapshot).is_empty() && turn_articles.is_empty();
+            if has_turn_progressed(
+                &before_timeline,
+                &timeline,
+                running,
+                last_unforkable,
+                has_user_waiting,
+            ) {
+                saw_new_turn = true;
+            }
+            let ready = saw_new_turn
+                && !running
                 && editor(&snapshot).is_ok()
-                && articles.len() > before_articles
-                && articles
+                && !turn_articles.is_empty()
+                && turn_articles
                     .last()
                     .is_some_and(|&idx| article_footer_copy(&snapshot, idx).is_some());
             if ready {
-                let last_idx = *articles.last().unwrap();
-                let shape = (articles.len(), snapshot[last_idx].end - last_idx);
-                let count = match stable {
-                    Some((n, span, c)) if (n, span) == shape => c + 1,
+                stopped_polls = 0;
+                let last_idx = *turn_articles.last().unwrap();
+                let shape = (
+                    turn_articles.len(),
+                    snapshot[last_idx].end - last_idx,
+                    article_signature(&snapshot, last_idx),
+                );
+                let count = match &stable {
+                    Some((n, span, sig, c))
+                        if (*n, *span, sig.as_str()) == (shape.0, shape.1, shape.2.as_str()) =>
+                    {
+                        c + 1
+                    }
                     _ => 1,
                 };
-                stable = Some((shape.0, shape.1, count));
+                stable = Some((shape.0, shape.1, shape.2, count));
                 if count >= 2 {
                     let mut parts = vec![];
                     let mut wrong_writes = vec![];
-                    for &idx in &articles[before_articles..] {
+                    for &idx in &turn_articles {
                         if let Some(ws) = chat.cwd.as_deref() {
                             for p in bionic_internal_writes(&snapshot, idx, ws) {
                                 if !wrong_writes.contains(&p) {
@@ -1091,6 +1423,22 @@ impl Agent for Desktop {
                 }
             } else {
                 stable = None;
+                if saw_new_turn && !running && editor(&snapshot).is_ok() && turn_articles.is_empty()
+                {
+                    if let Some(err) = stopped_turn_error(&snapshot) {
+                        stopped_polls = stopped_polls.saturating_add(1);
+                        if stopped_polls >= 30 {
+                            if chat.tag.is_none() {
+                                chat.new = true;
+                            }
+                            bail!("{err}");
+                        }
+                    } else {
+                        stopped_polls = 0;
+                    }
+                } else {
+                    stopped_polls = 0;
+                }
             }
         }
     }
@@ -1226,5 +1574,113 @@ mod tests {
         assert_eq!(clean_tab_title("Demo Needs action"), "Demo");
         assert_eq!(clean_tab_title("Plain title"), "Plain title");
         assert_eq!(fingerprint("  Hello, World!  "), Some("hello world".into()));
+        assert!(is_user_article(ARTICLE, "You said"));
+        assert!(is_user_article(ARTICLE, "Tu mensaje"));
+        assert!(!is_user_article(ARTICLE, "Mensaje de Bionic"));
+        assert!(is_earlier_content_button(
+            BUTTON,
+            "Cargar contenido anterior",
+            true
+        ));
+        assert!(is_earlier_content_button(
+            BUTTON,
+            "Load earlier content",
+            true
+        ));
+        assert!(!is_earlier_content_button(
+            BUTTON,
+            "Cargar contenido anterior",
+            false
+        ));
+        assert!(is_retry_button(BUTTON, "Reintentar", true, true));
+        assert!(is_retry_button(BUTTON, "Retry", true, true));
+        assert!(!is_retry_button(BUTTON, "Retry", false, true));
+        assert!(is_placeholder_title("Nueva pestaña"));
+        assert!(is_placeholder_title("New tab"));
+        assert!(tab_matches_title(
+            Some("Project Architecture Notes"),
+            "project architecture notes"
+        ));
+    }
+    #[test]
+    fn paginated_turn_detection() {
+        // Virtualized DOM keeps only 2 turns: [U1, A1, U2, A2] -> [U2, A2, U3, A3]
+        // Assistant count stays 2, yet turn_assistant_indices isolates only A3.
+        let before = vec![
+            (false, "u1 8 00 pm".to_owned()),
+            (true, "a1 8 01 pm".to_owned()),
+            (false, "u2 8 12 pm".to_owned()),
+            (true, "a2 8 13 pm".to_owned()),
+        ];
+        // Pre-send unchanged state must not look like a new turn.
+        assert!(!has_turn_progressed(&before, &before, false, false, false));
+
+        // Immediately after clicking Send, U3 appears and evicts U1/A1.
+        let running_timeline = vec![
+            (false, "u2 8 12 pm".to_owned()),
+            (true, "a2 8 13 pm".to_owned()),
+            (false, "u3 9 48 pm".to_owned()),
+        ];
+        assert!(has_turn_progressed(
+            &before,
+            &running_timeline,
+            true,
+            false,
+            true
+        ));
+        assert_eq!(
+            turn_assistant_indices(&[(10, false), (20, true), (30, false)], 2),
+            Vec::<usize>::new()
+        );
+
+        // Once A3 finishes, assistant count is STILL 2, and only A3 (idx 40) is returned.
+        let done_timeline = vec![
+            (false, "u2 8 12 pm".to_owned()),
+            (true, "a2 8 13 pm".to_owned()),
+            (false, "u3 9 48 pm".to_owned()),
+            (true, "a3 9 48 pm".to_owned()),
+        ];
+        assert!(has_turn_progressed(
+            &before,
+            &done_timeline,
+            false,
+            false,
+            false
+        ));
+        assert_eq!(
+            turn_assistant_indices(&[(10, false), (20, true), (30, false), (40, true)], 2),
+            vec![40]
+        );
+
+        // Multi-article assistant turn returns all assistant articles after the last user article.
+        assert_eq!(
+            turn_assistant_indices(
+                &[(10, false), (20, true), (30, false), (40, true), (50, true)],
+                1
+            ),
+            vec![40, 50]
+        );
+
+        // Unknown-locale fallback without user articles still slices by count or returns latest.
+        assert_eq!(
+            turn_assistant_indices(&[(20, true), (40, true)], 1),
+            vec![40]
+        );
+        assert_eq!(
+            turn_assistant_indices(&[(20, true), (40, true)], 2),
+            vec![40]
+        );
+
+        // Stopped/interrupted turn detection ignores active auto-retries.
+        assert_eq!(
+            format_stopped_turn_detail(true, "Interrumpido").as_deref(),
+            Some("Bionic stopped before producing a response: Interrumpido")
+        );
+        assert_eq!(
+            format_stopped_turn_detail(true, "Reintentando en 5s..."),
+            None
+        );
+        assert_eq!(format_stopped_turn_detail(true, "Retrying in 5s..."), None);
+        assert_eq!(format_stopped_turn_detail(false, "Interrumpido"), None);
     }
 }
