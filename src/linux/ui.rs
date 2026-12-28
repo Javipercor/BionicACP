@@ -345,13 +345,21 @@ fn active_tab(nodes: &[Node]) -> Option<String> {
         .map(|n| clean_tab_title(&n.name))
         .filter(|s| !s.is_empty())
 }
+fn is_placeholder_title(title: &str) -> bool {
+    matches!(
+        norm(title).as_str(),
+        "new chat"
+            | "nuevo chat"
+            | "new session"
+            | "nueva sesión"
+            | "unnamed session"
+            | "sesión sin nombre"
+            | "untitled session"
+            | "sesión sin título"
+    )
+}
 fn real_tab_title(nodes: &[Node]) -> Option<String> {
-    active_tab(nodes).filter(|t| {
-        !matches!(
-            norm(t).as_str(),
-            "new chat" | "nuevo chat" | "new session" | "nueva sesión"
-        )
-    })
+    active_tab(nodes).filter(|t| !is_placeholder_title(t))
 }
 fn fingerprint(s: &str) -> Option<String> {
     let n = norm(s);
@@ -380,7 +388,10 @@ fn find_chat_control(nodes: &[Node], title: &str) -> Option<usize> {
 fn same_chat(nodes: &[Node], chat: &Chat) -> Result<()> {
     if let Some(fp) = &chat.tag {
         if let Some(title) = &chat.title {
-            if fp.len() < 16 {
+            if fp.len() < 16
+                && !is_placeholder_title(title)
+                && find_chat_control(nodes, title).is_some()
+            {
                 ensure!(
                     active_tab(nodes).as_deref() == Some(title.as_str()),
                     "Active chat does not match the session or the previous response is not visible yet"
@@ -392,10 +403,12 @@ fn same_chat(nodes: &[Node], chat: &Chat) -> Result<()> {
             "Active chat does not match the session or the previous response is not visible yet"
         );
     } else if let Some(title) = &chat.title {
-        ensure!(
-            active_tab(nodes).as_deref() == Some(title.as_str()),
-            "Active chat does not match the session or the previous response is not visible yet"
-        );
+        if !is_placeholder_title(title) {
+            ensure!(
+                active_tab(nodes).as_deref() == Some(title.as_str()),
+                "Active chat does not match the session or the previous response is not visible yet"
+            );
+        }
     }
     Ok(())
 }
