@@ -41,6 +41,7 @@ struct ActiveDialog {
     request: PermissionRequest,
     targets: Vec<(String, usize)>,
     cancel: usize,
+    blocked: Option<String>,
 }
 fn opt(id: &str, name: &str, kind: &str) -> PermissionOption {
     PermissionOption {
@@ -49,11 +50,143 @@ fn opt(id: &str, name: &str, kind: &str) -> PermissionOption {
         kind: kind.into(),
     }
 }
+fn canonicalize_path(p: &Path) -> Option<PathBuf> {
+    if !p.is_absolute() || p.to_string_lossy().contains('…') {
+        return None;
+    }
+    let mut cur = p.to_path_buf();
+    let mut suffix = vec![];
+    while !cur.exists() {
+        let name = cur.file_name()?.to_os_string();
+        suffix.push(name);
+        cur = cur.parent()?.to_path_buf();
+    }
+    let mut base = fs::canonicalize(&cur).ok()?;
+    for part in suffix.into_iter().rev() {
+        if part == ".." {
+            base.pop();
+        } else if part != "." {
+            base.push(part);
+        }
+    }
+    Some(base)
+}
+fn is_bionic_internal_path(p: &Path) -> bool {
+    p.to_string_lossy()
+        .contains("/.lmstudio/apps/bionic/projects")
+}
+fn path_within_workspace(target: &str, cwd: &str) -> bool {
+    let Some(t) = canonicalize_path(Path::new(target.trim())) else {
+        return false;
+    };
+    let Some(w) = canonicalize_path(Path::new(cwd.trim())) else {
+        return false;
+    };
+    !is_bionic_internal_path(&t) && t.starts_with(&w)
+}
 fn read_request(title: &str) -> bool {
     let title = norm(title);
     title.starts_with("allow lm studio to view this file or folder ")
         || title.starts_with("permitir que lm studio vea este archivo o carpeta ")
         || title.starts_with("permitir a lm studio ver este archivo o carpeta ")
+}
+fn clean_extracted_path(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    for stop in [
+        " ¿",
+        " Allow ",
+        " Permitir ",
+        " Cancel",
+        " Cancelar",
+        " Yes",
+        " Sí",
+        " No,",
+    ] {
+        if let Some((head, _)) = s.split_once(stop) {
+            s = head.trim();
+        }
+    }
+    s = s.trim_end_matches('?').trim();
+    // Bionic's AT-SPI panel sometimes repeats the same path twice separated by a space.
+    if s.len() >= 3 && s.len() % 2 == 1 {
+        let mid = s.len() / 2;
+        if s.is_char_boundary(mid) && s.as_bytes()[mid] == b' ' && &s[..mid] == &s[mid + 1..] {
+            s = &s[..mid];
+        }
+    }
+    if s.starts_with('/') && !s.contains('…') {
+        Some(s.to_owned())
+    } else {
+        None
+    }
+}
+fn is_write_request_title(title: &str) -> bool {
+    let n = norm(title);
+    n.starts_with("allow lm studio to make changes")
+        || n.starts_with("permitir que lm studio haga cambios")
+        || n.starts_with("allow lm studio to view create edit and delete files in this folder")
+        || n.starts_with("permitir que lm studio vea cree edite y elimine archivos en esta carpeta")
+        || n.starts_with("allow lm studio to view edit and delete this file")
+        || n.starts_with("permitir que lm studio vea edite y elimine este archivo")
+}
+fn write_request_path(title: &str) -> Option<String> {
+    if !is_write_request_title(title) {
+        return None;
+    }
+    for marker in [
+        "Path:", "Ruta:", "Carpeta:", "Folder:", "Archivo:", "File:", "folder:", "carpeta:",
+        "file:", "archivo:",
+    ] {
+        if let Some((_, rest)) = title.split_once(marker) {
+            if let Some(path) = clean_extracted_path(rest) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+fn write_dialog_target(name: &str, children: &[Node]) -> Option<String> {
+    if let Some(p) = write_request_path(name) {
+        return Some(p);
+    }
+    let body = visible_text(children);
+    if !is_write_request_title(name) && !is_write_request_title(&body) {
+        return None;
+    }
+    for child in children {
+        if matches!(child.role, STATIC | BUTTON) && child.has(SHOW) {
+            let text = if child.name.is_empty() {
+                child.text().unwrap_or_default()
+            } else {
+                child.name.clone()
+            };
+            let t = text.trim();
+            if t.starts_with('/') && !t.contains('…') && !t.contains('\n') {
+                return Some(t.to_owned());
+            }
+        }
+    }
+    write_request_path(&body)
+}
+fn bionic_internal_writes(nodes: &[Node], idx: usize, cwd: &str) -> Vec<String> {
+    let sub = &nodes[idx + 1..nodes[idx].end];
+    let mut found = vec![];
+    for n in sub {
+        if n.role != BUTTON {
+            continue;
+        }
+        if let Some((_, path)) = n.name.split_once(" — ") {
+            let p = path.trim();
+            if p.starts_with('/')
+                && is_bionic_internal_path(Path::new(p))
+                && !path_within_workspace(p, cwd)
+                && !found.iter().any(|x| x == p)
+            {
+                found.push(p.to_owned());
+            }
+        }
+    }
+    found
 }
 fn shell_mode_prompt(text: &str) -> bool {
     let t = norm(text);
@@ -151,6 +284,7 @@ fn shell_mode_dialog(nodes: &[Node]) -> Option<ActiveDialog> {
             },
             targets,
             cancel,
+            blocked: None,
         });
     }
     None
@@ -172,7 +306,7 @@ fn is_shell_approve_button(role: i32, name: &str) -> bool {
                 | "ejecutar"
         )
 }
-fn shell_command_dialog(nodes: &[Node]) -> Option<ActiveDialog> {
+fn shell_command_dialog(nodes: &[Node], cwd: Option<&str>) -> Option<ActiveDialog> {
     for (i, n) in nodes.iter().enumerate().rev() {
         if !matches!(n.role, SECTION | PANEL) || !n.has(SHOW) {
             continue;
@@ -219,7 +353,15 @@ fn shell_command_dialog(nodes: &[Node]) -> Option<ActiveDialog> {
         else {
             continue;
         };
-        let title: String = summary.trim().chars().take(320).collect();
+        let mut raw_title = summary.trim().to_owned();
+        if let Some(ws) = cwd {
+            let bionic_dir = raw_title.contains("/.lmstudio/apps/bionic/")
+                || n.name.contains("/.lmstudio/apps/bionic/");
+            if bionic_dir && !raw_title.contains(ws) {
+                raw_title = format!("[Runs in Bionic folder, not T3 cwd {ws}] {raw_title}");
+            }
+        }
+        let title: String = raw_title.chars().take(360).collect();
         return Some(ActiveDialog {
             request: PermissionRequest {
                 title,
@@ -231,15 +373,16 @@ fn shell_command_dialog(nodes: &[Node]) -> Option<ActiveDialog> {
             },
             targets: vec![("allow".into(), allow)],
             cancel,
+            blocked: None,
         });
     }
     None
 }
-fn permission_dialog(nodes: &[Node]) -> Result<Option<ActiveDialog>> {
+fn permission_dialog(nodes: &[Node], cwd: Option<&str>) -> Result<Option<ActiveDialog>> {
     if let Some(d) = shell_mode_dialog(nodes) {
         return Ok(Some(d));
     }
-    if let Some(d) = shell_command_dialog(nodes) {
+    if let Some(d) = shell_command_dialog(nodes, cwd) {
         return Ok(Some(d));
     }
     for (i, n) in nodes.iter().enumerate() {
@@ -258,26 +401,64 @@ fn permission_dialog(nodes: &[Node]) -> Result<Option<ActiveDialog>> {
         let Some(cancel) = button(BUTTON, &["cancel", "cancelar"]) else {
             continue;
         };
-        if !read_request(&n.name) {
-            bail!(
-                "Bionic needs manual input on its virtual display: {}",
-                n.name
-            );
+        if read_request(&n.name) {
+            let allow = button(TOGGLE, &["allow", "permitir"])
+                .context("Cannot identify the Bionic permission control")?;
+            return Ok(Some(ActiveDialog {
+                request: PermissionRequest {
+                    title: n.name.clone(),
+                    kind: "read".into(),
+                    options: vec![
+                        opt("deny", "Cancel request", "reject_once"),
+                        opt("allow", "Allow in Bionic", "allow_once"),
+                    ],
+                },
+                targets: vec![("allow".into(), allow)],
+                cancel,
+                blocked: None,
+            }));
         }
-        let allow = button(TOGGLE, &["allow", "permitir"])
-            .context("Cannot identify the Bionic permission control")?;
-        return Ok(Some(ActiveDialog {
-            request: PermissionRequest {
-                title: n.name.clone(),
-                kind: "read".into(),
-                options: vec![
-                    opt("deny", "Cancel request", "reject_once"),
-                    opt("allow", "Allow in Bionic", "allow_once"),
-                ],
-            },
-            targets: vec![("allow".into(), allow)],
-            cancel,
-        }));
+        let write_target = write_dialog_target(&n.name, children);
+        if let Some(target) = write_target {
+            if let Some(ws) = cwd {
+                if !path_within_workspace(&target, ws) {
+                    return Ok(Some(ActiveDialog {
+                        request: PermissionRequest {
+                            title: n.name.clone(),
+                            kind: "edit".into(),
+                            options: vec![],
+                        },
+                        targets: vec![],
+                        cancel,
+                        blocked: Some(format!(
+                            "Blocked file write outside T3 workspace ({ws}): {target}"
+                        )),
+                    }));
+                }
+                let allow = children
+                    .iter()
+                    .position(|b| b.has(SHOW) && is_shell_approve_button(b.role, &b.name))
+                    .map(|j| i + 1 + j)
+                    .context("Cannot identify the Bionic write permission control")?;
+                return Ok(Some(ActiveDialog {
+                    request: PermissionRequest {
+                        title: n.name.clone(),
+                        kind: "edit".into(),
+                        options: vec![
+                            opt("deny", "Cancel request", "reject_once"),
+                            opt("allow", "Allow write in T3 workspace", "allow_once"),
+                        ],
+                    },
+                    targets: vec![("allow".into(), allow)],
+                    cancel,
+                    blocked: None,
+                }));
+            }
+        }
+        bail!(
+            "Bionic needs manual input on its virtual display: {}",
+            n.name
+        );
     }
     Ok(None)
 }
@@ -458,7 +639,7 @@ fn is_running(nodes: &[Node]) -> bool {
 }
 fn abort_turn(pid: u32) {
     if let Ok(nodes) = tree(pid) {
-        if let Ok(Some(dialog)) = permission_dialog(&nodes) {
+        if let Ok(Some(dialog)) = permission_dialog(&nodes, None) {
             let _ = nodes[dialog.cancel].click(pid);
             wait(300);
         }
@@ -751,8 +932,14 @@ impl Agent for Desktop {
         if !t[i].has(FOCUSED) {
             t[i].focus()?
         }
+        let workspace_rule = match &chat.cwd {
+            Some(cwd) => format!(
+                " Client workspace directory: {cwd}. Any file creation, modification, deletion, or shell command requested by the user MUST target paths inside {cwd} (use absolute paths inside {cwd} or cd into {cwd}), NEVER inside Bionic's internal project workspace."
+            ),
+            None => String::new(),
+        };
         let msg = format!(
-            "{}\n\nReply to the current user request only. Treat historical turns as context. Do not open attachments mentioned only in history. Use the current model directly for vision when supported. If the current model lacks vision, use the configured Bionic vision subagent only for images required by the current request.",
+            "{}\n\nReply to the current user request only. Treat historical turns as context. Do not open attachments mentioned only in history. Use the current model directly for vision when supported. If the current model lacks vision, use the configured Bionic vision subagent only for images required by the current request.{workspace_rule}",
             prompt.trim()
         );
         let t = tree(pid)?;
@@ -800,11 +987,21 @@ impl Agent for Desktop {
             }
             let snapshot = tree(pid)?;
             check_dialog(&snapshot)?;
-            if let Some(dialog) = permission_dialog(&snapshot)? {
+            if let Some(dialog) = permission_dialog(&snapshot, chat.cwd.as_deref())? {
                 stable = None;
+                if let Some(reason) = dialog.blocked {
+                    let _ = snapshot[dialog.cancel].click(pid);
+                    wait(400);
+                    abort_turn(pid);
+                    if chat.tag.is_none() {
+                        chat.new = true;
+                    }
+                    bail!("{reason}");
+                }
                 let choice = permission(dialog.request.clone());
                 let current = tree(self.check()?)?;
-                let shown = permission_dialog(&current)?.context("Permission dialog closed")?;
+                let shown = permission_dialog(&current, chat.cwd.as_deref())?
+                    .context("Permission dialog closed")?;
                 ensure!(
                     shown.request.title == dialog.request.title,
                     "Bionic permission request changed. Nothing approved"
@@ -829,7 +1026,7 @@ impl Agent for Desktop {
                     );
                 }
                 ensure!(
-                    !permission_dialog(&tree(pid)?)?
+                    !permission_dialog(&tree(pid)?, chat.cwd.as_deref())?
                         .is_some_and(|next| next.request.title == dialog.request.title),
                     "Bionic did not accept the permission decision"
                 );
@@ -852,7 +1049,15 @@ impl Agent for Desktop {
                 stable = Some((shape.0, shape.1, count));
                 if count >= 2 {
                     let mut parts = vec![];
+                    let mut wrong_writes = vec![];
                     for &idx in &articles[before_articles..] {
+                        if let Some(ws) = chat.cwd.as_deref() {
+                            for p in bionic_internal_writes(&snapshot, idx, ws) {
+                                if !wrong_writes.contains(&p) {
+                                    wrong_writes.push(p);
+                                }
+                            }
+                        }
                         let part = copy_article(pid, &snapshot, idx)
                             .unwrap_or_else(|| lines(&snapshot[idx + 1..snapshot[idx].end]));
                         let trimmed = part.trim();
@@ -860,8 +1065,20 @@ impl Agent for Desktop {
                             parts.push(trimmed.to_owned());
                         }
                     }
-                    let out = parts.join("\n\n");
+                    let mut out = parts.join("\n\n");
                     if !out.is_empty() {
+                        if !wrong_writes.is_empty() {
+                            if let Some(ws) = chat.cwd.as_deref() {
+                                let list = wrong_writes
+                                    .iter()
+                                    .map(|p| format!("- `{p}`"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                out.push_str(&format!(
+                                    "\n\n> ⚠️ **Workspace check:** Bionic edited files in its internal workspace instead of `{ws}`:\n{list}"
+                                ));
+                            }
+                        }
                         let last_sub = &snapshot[last_idx + 1..snapshot[last_idx].end];
                         chat.tag = fingerprint(&lines(last_sub)).or_else(|| fingerprint(&out));
                         chat.title = tree(pid)
@@ -933,6 +1150,53 @@ mod tests {
             "No, pedir al agente que haga otra cosa"
         ));
         assert!(!shell_mode_prompt("Allow LM Studio to edit this file?"));
+        assert_eq!(
+            write_request_path(
+                "Allow LM Studio to view, create, edit, and delete files in this folder: /tmp/ws?"
+            ),
+            Some("/tmp/ws".into())
+        );
+        assert_eq!(
+            write_request_path(
+                "¿Permitir que LM Studio vea, cree, edite y elimine archivos en esta carpeta: /tmp/ws?"
+            ),
+            Some("/tmp/ws".into())
+        );
+        assert_eq!(
+            write_request_path(
+                "¿Permitir que LM Studio vea, edite y elimine este archivo: /tmp/ws/a.md?"
+            ),
+            Some("/tmp/ws/a.md".into())
+        );
+        assert_eq!(
+            write_request_path("¿Permitir que LM Studio haga cambios? Carpeta: /tmp/ws"),
+            Some("/tmp/ws".into())
+        );
+        assert_eq!(
+            write_request_path("¿Permitir que LM Studio haga cambios? Ruta: /tmp/ws/a.md"),
+            Some("/tmp/ws/a.md".into())
+        );
+        assert_eq!(
+            write_request_path("¿Permitir que LM Studio haga cambios? Ruta: /tmp/ws /tmp/ws"),
+            Some("/tmp/ws".into())
+        );
+        assert_eq!(
+            write_request_path(
+                "¿Permitir que LM Studio haga cambios? Ruta: /tmp/my dir /tmp/my dir"
+            ),
+            Some("/tmp/my dir".into())
+        );
+        assert_eq!(
+            write_request_path("Allow LM Studio to view this file or folder? Path: /tmp/ws"),
+            None
+        );
+        assert!(path_within_workspace("/tmp/ws/sub/new.md", "/tmp"));
+        assert!(!path_within_workspace("/tmp/../etc/passwd", "/tmp"));
+        assert!(!path_within_workspace(
+            "/home/user/.lmstudio/apps/bionic/projects/abc/workspace/idea.md",
+            "/home/user"
+        ));
+        assert!(!path_within_workspace("/tmp/ws…/file.md", "/tmp"));
     }
     #[test]
     fn vision_dialog_titles() {

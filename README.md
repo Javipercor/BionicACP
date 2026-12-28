@@ -8,7 +8,7 @@ Unofficial local [Agent Client Protocol (ACP)](https://agentclientprotocol.com/)
 
 T3 Code (or any ACP client) launches this Rust binary as a local ACP provider over stdio. The bridge sends text to Bionic Desktop through AT-SPI on a private Xvfb display and returns the reply to the client.
 
-**Check the active project in Bionic before asking it to edit files.** Bionic runs with its own workspace and permissions. The wrapper does not forward the client's working directory or MCP servers.
+**Check the active workspace before approving edits.** The bridge forwards the ACP client's working directory (`cwd`) to Bionic, enforces that write permission prompts target paths inside `cwd` (never Bionic's internal project folder), and flags if Bionic edits files in its own internal workspace. Client MCP servers are ignored.
 
 ## Prerequisites
 
@@ -45,10 +45,11 @@ printf 'Summarize this text:\nHello world\n' | "$B" ask
 During an ACP turn, the wrapper forwards recognized English and Spanish Bionic permission prompts to the client through `session/request_permission`:
 
 - **File and folder read requests** (`read`): review the full path and allow or cancel.
+- **File and folder write/edit/delete requests inside the client workspace (`cwd`)** (`edit`): verified against the session's `cwd` (canonicalized, blocking path traversal and Bionic's internal `.lmstudio/apps/bionic/projects` folder). Requests outside `cwd` are automatically cancelled and rejected.
 - **Shell access setup** (`execute`): choose **Auto Review (Recommended)**, **Manual Review**, **Don't allow shell commands**, or **Cancel request**.
-- **Shell command confirmations** (`execute`): review the command warning and approve once or cancel.
+- **Shell command confirmations** (`execute`): review the command (with a warning if Bionic targets its own workspace instead of `cwd`) and approve once or cancel.
 
-A cancellation, client error or 90 seconds without a decision cancels the request in Bionic. This deadline applies only to permission decisions. The standalone CLI declines these requests. File write, edit and delete prompts remain under manual review in Bionic Desktop.
+A cancellation, client error or 90 seconds without a decision cancels the request in Bionic. This deadline applies only to permission decisions. The standalone CLI declines these requests.
 
 ## Vision fallback
 
@@ -95,7 +96,7 @@ These constraints come from controlling one visible editor through AT-SPI. They 
 
 | Behavior | Source and scope |
 | --- | --- |
-| Multiple ACP sessions per process | [serve](src/protocol.rs) keeps separate model choices, reply fingerprints and tab titles (persisted privately in `$XDG_RUNTIME_DIR/bionic-virtual/sessions.json` for `session/load` across provider restarts), switching tabs automatically when needed. Only one turn can run at a time. Only the first session can use `--current`. The client working directory is ignored. |
+| Multiple ACP sessions per process | [serve](src/protocol.rs) keeps separate model choices, client `cwd`, reply fingerprints and tab titles (persisted privately in `$XDG_RUNTIME_DIR/bionic-virtual/sessions.json` for `session/load` across provider restarts), switching tabs automatically when needed. Only one turn can run at a time. Only the first session can use `--current`. |
 | One cooperating desktop operation at a time | [lock and run](src/linux.rs) and [Desktop::ask and utility](src/linux/ui.rs) use a nonblocking `acp-bionic-bridge.lock` in the runtime directory, normally per user. Contending operations fail immediately. Startup uses a separate lock. |
 | One text update per successful turn | [Desktop::ask](src/linux/ui.rs) waits until a new assistant message finishes (Interrupt gone, editor editable, footer Copy/Fork controls stable across two polls) and copies its Markdown via Bionic's Copy control, falling back to accessibility text if needed. Cancellation clicks Cancel/Interrupt in Bionic. |
 | Accessibility traversal | [visit](src/linux/at.rs) walks the tree iteratively, rejecting cycles without a fixed node or depth cap. |

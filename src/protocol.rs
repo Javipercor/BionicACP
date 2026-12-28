@@ -44,6 +44,7 @@ pub struct Chat {
     pub new: bool,
     pub tag: Option<String>,
     pub title: Option<String>,
+    pub cwd: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionOption {
@@ -89,6 +90,12 @@ fn text(p: &Value) -> Result<String> {
     validate(&s)?;
     Ok(s)
 }
+fn clean_cwd(p: &Value) -> Option<String> {
+    let raw = p["cwd"].as_str()?;
+    let s = sanitize(raw);
+    let trimmed = s.trim();
+    (!trimmed.is_empty() && std::path::Path::new(trimmed).is_absolute()).then(|| trimmed.to_owned())
+}
 fn load_sessions(path: Option<&std::path::Path>) -> std::collections::HashMap<String, Chat> {
     let mut out = std::collections::HashMap::new();
     let Some(path) = path else {
@@ -111,6 +118,7 @@ fn load_sessions(path: Option<&std::path::Path>) -> std::collections::HashMap<St
                 new: v["new"].as_bool().unwrap_or(true),
                 tag: v["tag"].as_str().map(str::to_owned),
                 title: v["title"].as_str().map(str::to_owned),
+                cwd: v["cwd"].as_str().map(str::to_owned),
             },
         );
     }
@@ -132,6 +140,7 @@ fn save_sessions(
                 "new": c.new,
                 "tag": c.tag,
                 "title": c.title,
+                "cwd": c.cwd,
             }),
         );
     }
@@ -306,6 +315,7 @@ pub fn serve(
                 let mut chat = template.clone();
                 // Only the first session can explicitly adopt the visible chat.
                 chat.new |= created > 1;
+                chat.cwd = clean_cwd(p).or(chat.cwd);
                 sessions.insert(sid.clone(), chat);
                 save_sessions(store.as_deref(), &sessions);
                 let list: Vec<_> = models
@@ -322,6 +332,7 @@ pub fn serve(
                     error(id, -32602, "Missing sessionId")?;
                     continue;
                 }
+                let req_cwd = clean_cwd(p);
                 if !sessions.contains_key(sid) {
                     let disk = load_sessions(store.as_deref());
                     let mut chat = disk.get(sid).cloned().unwrap_or_else(|| {
@@ -334,7 +345,13 @@ pub fn serve(
                     if resolve(&models, &chat.model).is_err() {
                         chat.model = template.model.clone();
                     }
+                    if let Some(cwd) = req_cwd {
+                        chat.cwd = Some(cwd);
+                    }
                     sessions.insert(sid.to_owned(), chat);
+                    save_sessions(store.as_deref(), &sessions);
+                } else if let Some(cwd) = req_cwd {
+                    sessions.get_mut(sid).unwrap().cwd = Some(cwd);
                     save_sessions(store.as_deref(), &sessions);
                 }
                 let current = sessions[sid].model.clone();
@@ -450,6 +467,7 @@ mod mock_acp {
                     new: true,
                     tag: None,
                     title: None,
+                    cwd: None,
                 },
                 None,
             )
