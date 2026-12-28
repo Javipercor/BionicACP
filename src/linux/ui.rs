@@ -1,6 +1,5 @@
 use super::at::*;
 use super::*;
-use std::io::Read;
 
 pub struct Desktop {
     pid: Result<u32, String>,
@@ -346,6 +345,20 @@ fn active_tab(nodes: &[Node]) -> Option<String> {
         .map(|n| clean_tab_title(&n.name))
         .filter(|s| !s.is_empty())
 }
+fn real_tab_title(nodes: &[Node]) -> Option<String> {
+    active_tab(nodes).filter(|t| {
+        !matches!(
+            norm(t).as_str(),
+            "new chat" | "nuevo chat" | "new session" | "nueva sesión"
+        )
+    })
+}
+fn fingerprint(s: &str) -> Option<String> {
+    let n = norm(s);
+    let fp: String = n.chars().take(80).collect();
+    let fp = fp.trim().to_owned();
+    (!fp.is_empty()).then_some(fp)
+}
 fn find_chat_control(nodes: &[Node], title: &str) -> Option<usize> {
     let wanted = norm(title);
     if wanted.is_empty() {
@@ -365,11 +378,24 @@ fn find_chat_control(nodes: &[Node], title: &str) -> Option<usize> {
     })
 }
 fn same_chat(nodes: &[Node], chat: &Chat) -> Result<()> {
-    if let Some(tag) = &chat.tag {
+    if let Some(fp) = &chat.tag {
+        if let Some(title) = &chat.title {
+            if fp.len() < 16 {
+                ensure!(
+                    active_tab(nodes).as_deref() == Some(title.as_str()),
+                    "Active chat does not match the session or the previous response is not visible yet"
+                );
+            }
+        }
         ensure!(
-            lines(nodes).contains(&format!("END{tag}")),
+            norm(&lines(nodes)).contains(fp),
             "Active chat does not match the session or the previous response is not visible yet"
-        )
+        );
+    } else if let Some(title) = &chat.title {
+        ensure!(
+            active_tab(nodes).as_deref() == Some(title.as_str()),
+            "Active chat does not match the session or the previous response is not visible yet"
+        );
     }
     Ok(())
 }
@@ -390,6 +416,18 @@ fn ensure_chat(pid: u32, nodes: Vec<Node>, chat: &Chat) -> Result<Vec<Node>> {
     same_chat(&nodes, chat)?;
     Ok(nodes)
 }
+fn is_interrupt_button(n: &Node) -> bool {
+    n.role == BUTTON
+        && n.has(SHOW)
+        && n.has(ENABLED)
+        && matches!(
+            norm(&n.name).as_str(),
+            "interrupt" | "interrumpir" | "stop" | "detener"
+        )
+}
+fn is_running(nodes: &[Node]) -> bool {
+    nodes.iter().any(is_interrupt_button)
+}
 fn abort_turn(pid: u32) {
     if let Ok(nodes) = tree(pid) {
         if let Ok(Some(dialog)) = permission_dialog(&nodes) {
@@ -398,30 +436,11 @@ fn abort_turn(pid: u32) {
         }
     }
     if let Ok(nodes) = tree(pid) {
-        if let Some(btn) = nodes.iter().find(|n| {
-            n.role == BUTTON
-                && n.has(SHOW)
-                && n.has(ENABLED)
-                && matches!(
-                    norm(&n.name).as_str(),
-                    "interrupt" | "interrumpir" | "stop" | "detener"
-                )
-        }) {
+        if let Some(btn) = nodes.iter().find(|n| is_interrupt_button(n)) {
             let _ = btn.click(pid);
             wait(300);
         }
     }
-}
-fn last_tag(s: &str) -> Option<&str> {
-    s.rsplit("BEGIN")
-        .filter_map(|p| p.get(..10))
-        .filter(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
-        .find(|p| extract(s, p).is_some())
-}
-#[cfg(test)]
-fn last(s: &str) -> Option<String> {
-    let tag = last_tag(s)?;
-    extract(s, tag)
 }
 fn is_assistant_article(role: i32, name: &str) -> bool {
     role == ARTICLE
@@ -433,47 +452,56 @@ fn is_assistant_article(role: i32, name: &str) -> bool {
 fn is_copy_button(role: i32, name: &str, enabled: bool) -> bool {
     role == BUTTON && enabled && matches!(norm(name).as_str(), "copy" | "copiar")
 }
-fn assistant_copy(nodes: &[Node], tag: &str) -> Option<usize> {
-    for (i, n) in nodes.iter().enumerate() {
-        if !is_assistant_article(n.role, &n.name) {
-            continue;
-        }
-        let sub = &nodes[i + 1..n.end];
-        if extract(&lines(sub), tag).is_none() {
-            continue;
-        }
-        // The message-level Copy button sits in the footer after any code-block Copy buttons.
-        if let Some(j) = sub
-            .iter()
-            .rposition(|b| is_copy_button(b.role, &b.name, b.has(ENABLED)))
-        {
-            return Some(i + 1 + j);
-        }
-    }
-    None
+fn is_fork_button(role: i32, name: &str) -> bool {
+    role == BUTTON && matches!(norm(name).as_str(), "fork" | "crear una rama")
 }
-fn copy_marked(pid: u32, tag: &str, cancel: &AtomicBool) -> Option<String> {
-    let until = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < until && !cancel.load(Ordering::Acquire) {
-        if let Ok(nodes) = tree(pid) {
-            if let Some(btn) = assistant_copy(&nodes, tag) {
-                if focus(pid).is_ok() && nodes[btn].click(pid).is_ok() {
-                    for delay in [150, 250] {
-                        wait(delay);
-                        if let Ok(mut cb) = arboard::Clipboard::new() {
-                            let copied = cb.get_text().ok();
-                            if let Some(raw) =
-                                copied.and_then(|s| extract(&s.replace("\r\n", "\n"), tag))
-                            {
-                                let _ = cb.clear();
-                                return Some(raw);
-                            }
-                        }
-                    }
+fn assistant_articles(nodes: &[Node]) -> Vec<usize> {
+    nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| is_assistant_article(n.role, &n.name))
+        .map(|(i, _)| i)
+        .collect()
+}
+fn article_footer_copy(nodes: &[Node], idx: usize) -> Option<usize> {
+    let sub = &nodes[idx + 1..nodes[idx].end];
+    if !sub.iter().any(|b| is_fork_button(b.role, &b.name)) {
+        return None;
+    }
+    // The message-level Copy button sits in the footer after any code-block Copy buttons.
+    sub.iter()
+        .rposition(|b| is_copy_button(b.role, &b.name, b.has(ENABLED)))
+        .map(|j| idx + 1 + j)
+}
+fn matches_article(copied: &str, rendered: &str) -> bool {
+    let c = norm(copied);
+    let r = norm(rendered);
+    if c.is_empty() {
+        return false;
+    }
+    let words: Vec<&str> = c.split_whitespace().take(3).collect();
+    !words.is_empty() && words.iter().any(|w| r.contains(w))
+}
+fn copy_article(pid: u32, nodes: &[Node], idx: usize) -> Option<String> {
+    let btn = article_footer_copy(nodes, idx)?;
+    let rendered = lines(&nodes[idx + 1..nodes[idx].end]);
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        let _ = cb.clear();
+    }
+    if focus(pid).is_err() || nodes[btn].click(pid).is_err() {
+        return None;
+    }
+    for delay in [150, 250] {
+        wait(delay);
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            if let Ok(text) = cb.get_text() {
+                let cleaned = text.replace("\r\n", "\n");
+                if matches_article(&cleaned, &rendered) {
+                    let _ = cb.clear();
+                    return Some(cleaned.trim().to_owned());
                 }
             }
         }
-        wait(250);
     }
     None
 }
@@ -629,11 +657,11 @@ impl Desktop {
                 println!("Confirmed: {key}")
             }
             Cmd::Last => {
-                let text = lines(&nodes);
-                let tag = last_tag(&text).context("No marked response visible")?;
-                let out = copy_marked(pid, tag, &AtomicBool::new(false))
-                    .or_else(|| extract(&text, tag))
-                    .context("No marked response visible")?;
+                let idx = *assistant_articles(&nodes)
+                    .last()
+                    .context("No assistant response visible")?;
+                let out = copy_article(pid, &nodes, idx)
+                    .unwrap_or_else(|| lines(&nodes[idx + 1..nodes[idx].end]));
                 println!("{out}");
             }
             _ => bail!("Unknown action"),
@@ -695,10 +723,10 @@ impl Agent for Desktop {
         if !t[i].has(FOCUSED) {
             t[i].focus()?
         }
-        let mut bytes = [0u8; 5];
-        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-        let tag: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        let msg = format!("Start the final answer with BEGIN immediately followed by {tag} on its own line and finish with END immediately followed by {tag} on its own line. No spaces or Markdown formatting on either marker. Use normal Markdown formatting for the answer body when helpful. Request: {}\n\nReply to the current user request only. Treat historical turns as context. Do not open attachments mentioned only in history. Use the current model directly for vision when supported. If the current model lacks vision, use the configured Bionic vision subagent only for images required by the current request. Remember the requested answer markers.", prompt.trim());
+        let msg = format!(
+            "{}\n\nReply to the current user request only. Treat historical turns as context. Do not open attachments mentioned only in history. Use the current model directly for vision when supported. If the current model lacks vision, use the configured Bionic vision subagent only for images required by the current request.",
+            prompt.trim()
+        );
         let t = tree(pid)?;
         same_chat(&t, chat)?;
         ensure!(t[clean_editor(&t)?].has(FOCUSED), "Editor lacks focus");
@@ -729,8 +757,10 @@ impl Agent for Desktop {
         }
         same_chat(&t, chat)?;
         check_cancel()?;
+        let before_articles = assistant_articles(&t).len();
         btn.click(pid)?;
         // A Bionic turn can include long-running tools. Leave cancellation to the client.
+        let mut stable: Option<(usize, usize, u8)> = None;
         loop {
             wait(490);
             if cancel.load(Ordering::Acquire) {
@@ -743,6 +773,7 @@ impl Agent for Desktop {
             let snapshot = tree(pid)?;
             check_dialog(&snapshot)?;
             if let Some(dialog) = permission_dialog(&snapshot)? {
+                stable = None;
                 let choice = permission(dialog.request.clone());
                 let current = tree(self.check()?)?;
                 let shown = permission_dialog(&current)?.context("Permission dialog closed")?;
@@ -776,15 +807,45 @@ impl Agent for Desktop {
                 );
                 continue;
             }
-            let text = lines(&snapshot);
-            if let Some(fallback) = extract(&text, &tag) {
-                let out = copy_marked(pid, &tag, cancel).unwrap_or(fallback);
-                chat.tag = Some(tag);
-                chat.title = tree(pid)
-                    .ok()
-                    .and_then(|n| active_tab(&n))
-                    .or_else(|| active_tab(&snapshot));
-                return Ok(out);
+            let articles = assistant_articles(&snapshot);
+            let ready = !is_running(&snapshot)
+                && editor(&snapshot).is_ok()
+                && articles.len() > before_articles
+                && articles
+                    .last()
+                    .is_some_and(|&idx| article_footer_copy(&snapshot, idx).is_some());
+            if ready {
+                let last_idx = *articles.last().unwrap();
+                let shape = (articles.len(), snapshot[last_idx].end - last_idx);
+                let count = match stable {
+                    Some((n, span, c)) if (n, span) == shape => c + 1,
+                    _ => 1,
+                };
+                stable = Some((shape.0, shape.1, count));
+                if count >= 2 {
+                    let mut parts = vec![];
+                    for &idx in &articles[before_articles..] {
+                        let part = copy_article(pid, &snapshot, idx)
+                            .unwrap_or_else(|| lines(&snapshot[idx + 1..snapshot[idx].end]));
+                        let trimmed = part.trim();
+                        if !trimmed.is_empty() {
+                            parts.push(trimmed.to_owned());
+                        }
+                    }
+                    let out = parts.join("\n\n");
+                    if !out.is_empty() {
+                        let last_sub = &snapshot[last_idx + 1..snapshot[last_idx].end];
+                        chat.tag = fingerprint(&lines(last_sub)).or_else(|| fingerprint(&out));
+                        chat.title = tree(pid)
+                            .ok()
+                            .and_then(|n| real_tab_title(&n))
+                            .or_else(|| real_tab_title(&snapshot))
+                            .or_else(|| chat.title.clone());
+                        return Ok(out);
+                    }
+                }
+            } else {
+                stable = None;
             }
         }
     }
@@ -845,17 +906,6 @@ mod tests {
         assert!(!vision_prompt("New chat"));
     }
     #[test]
-    fn newest() {
-        assert_eq!(
-            last("BEGINaaaaaaaaaa x ENDaaaaaaaaaa BEGIN1234567890 y END1234567890").unwrap(),
-            "y"
-        );
-        assert_eq!(
-            last_tag("BEGINaaaaaaaaaa x ENDaaaaaaaaaa BEGIN1234567890\n## Title\n- **item**\nEND1234567890"),
-            Some("1234567890")
-        );
-    }
-    #[test]
     fn assistant_copy_labels() {
         assert!(is_assistant_article(ARTICLE, "Bionic said"));
         assert!(is_assistant_article(ARTICLE, "Mensaje de Bionic"));
@@ -865,8 +915,17 @@ mod tests {
         assert!(is_copy_button(BUTTON, "Copiar", true));
         assert!(!is_copy_button(BUTTON, "Copy", false));
         assert!(!is_copy_button(BUTTON, "Copy URL", true));
+        assert!(is_fork_button(BUTTON, "Fork"));
+        assert!(is_fork_button(BUTTON, "Crear una rama"));
+        assert!(!is_fork_button(BUTTON, "Copy"));
+        assert!(matches_article("## Demo\n\n- **Bold**", "Demo\nBold"));
+        assert!(!matches_article(
+            "stale clipboard",
+            "completely different answer"
+        ));
         assert_eq!(clean_tab_title("Saludo Requiere una acción"), "Saludo");
         assert_eq!(clean_tab_title("Demo Needs action"), "Demo");
         assert_eq!(clean_tab_title("Plain title"), "Plain title");
+        assert_eq!(fingerprint("  Hello, World!  "), Some("hello world".into()));
     }
 }

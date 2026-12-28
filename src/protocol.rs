@@ -8,6 +8,7 @@ pub fn resolve(models: &Models, s: &str) -> Result<String> {
         .map(|x| x.0.clone())
         .context("Unknown model. Run acp-bionic-bridge models")
 }
+#[cfg(test)]
 pub fn extract(text: &str, tag: &str) -> Option<String> {
     let a = format!("BEGIN{tag}");
     let b = format!("END{tag}");

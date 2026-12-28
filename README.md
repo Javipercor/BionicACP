@@ -72,12 +72,12 @@ For an existing `acpRegistry_bionic` instance, close T3 and run `bash install.sh
 - `start` launches a persistent virtual display (isolated in a transient user systemd unit when available) or validates the existing session. `acp` also starts the virtual display automatically when needed. `status` reports its display and PID. `inspect` checks the editor and model selector.
 - `models` reads the cached cloud catalog from `~/.lmstudio/apps/bionic/.internal/ng-cloud-models.json`. A listing does not guarantee account access. `select --model "Kimi K3.1 Pro"` switches models without sending a prompt. ACP applies a requested model on the next prompt.
 - `ask` reads its argument or stdin. By default it starts a new chat. Use `--current` to continue the visible conversation. The wrapper pastes through the virtual clipboard, clears it after pasting, checks the draft before sending, and copies the assistant's Markdown reply via Bionic's Copy control (falling back to accessibility text if needed).
-- `last` looks for the latest marked response visible in the accessibility tree. Check it before retrying an interrupted request.
+- `last` copies the latest assistant reply visible in the active Bionic chat (with Markdown intact). Check it before retrying an interrupted request.
 - `stop` requests termination of the verified Bionic process and waits for it to exit. Review `$XDG_RUNTIME_DIR/bionic-virtual/rust.log` before sharing it.
 
 ## Limits and evidence
 
-Bionic controls model context, generation limits and [plan usage](https://lmstudio.ai/pricing). The [ACP prompt turn specification](https://agentclientprotocol.com/protocol/v1/prompt-turn) sets no universal character cap or reply deadline. The wrapper passes text through without truncating it or imposing a response timer. It normalizes CR and CRLF line endings, strips unsupported control characters, rejects blank input, joins ACP text blocks with newlines, trims the prompt and adds reply marker instructions.
+Bionic controls model context, generation limits and [plan usage](https://lmstudio.ai/pricing). The [ACP prompt turn specification](https://agentclientprotocol.com/protocol/v1/prompt-turn) sets no universal character cap or reply deadline. The wrapper passes text through without truncating it or imposing a response timer. It normalizes CR and CRLF line endings, strips unsupported control characters, rejects blank input, joins ACP text blocks with newlines, and trims the prompt.
 
 To inspect the cached model context values on this machine, run
 
@@ -87,7 +87,7 @@ jq -r '.payload[] | [.label, .maxContextLength] | @tsv' "$HOME/.lmstudio/apps/bi
 
 These are model context sizes in tokens. History and instructions also consume context. The catalog can be stale and cannot predict how much input Bionic will accept for a turn. For large CLI prompts, use stdin to avoid shell argument size limits.
 
-**If a reply never appears**, including when Bionic displays an error without the expected markers, polling can continue indefinitely. Use ACP `session/cancel` or press Ctrl+C in the CLI. Check Bionic before resending. Startup and model selection still have separate UI readiness checks.
+**If a reply never appears**, including when Bionic displays an unhandled error without creating an assistant message, polling can continue indefinitely. Use ACP `session/cancel` or press Ctrl+C in the CLI (which clicks Bionic's Cancel/Interrupt controls). Check Bionic before resending. Startup and model selection still have separate UI readiness checks.
 
 ### Desktop wrapper constraints
 
@@ -95,9 +95,9 @@ These constraints come from controlling one visible editor through AT-SPI. They 
 
 | Behavior | Source and scope |
 | --- | --- |
-| Multiple ACP sessions per process | [serve](src/protocol.rs) keeps separate model choices and chat markers. Only one turn can run at a time. To continue a previous chat, its last reply must be visible in Bionic. Only the first session can use `--current`. Session loading is disabled. The client working directory is ignored. |
+| Multiple ACP sessions per process | [serve](src/protocol.rs) keeps separate model choices, reply fingerprints and tab titles, switching tabs automatically when needed. Only one turn can run at a time. Only the first session can use `--current`. Session loading is disabled. The client working directory is ignored. |
 | One cooperating desktop operation at a time | [lock and run](src/linux.rs) and [Desktop::ask and utility](src/linux/ui.rs) use a nonblocking `acp-bionic-bridge.lock` in the runtime directory, normally per user. Contending operations fail immediately. Startup uses a separate lock. |
-| One text update per successful turn | [extract and serve](src/protocol.rs) require one matching pair of markers with nonempty content. Missing, repeated or hidden markers can prevent detection. The markers cannot prove the answer is complete. Cancellation is cooperative and Bionic may continue generating. |
+| One text update per successful turn | [Desktop::ask](src/linux/ui.rs) waits until a new assistant message finishes (Interrupt gone, editor editable, footer Copy/Fork controls stable across two polls) and copies its Markdown via Bionic's Copy control, falling back to accessibility text if needed. Cancellation clicks Cancel/Interrupt in Bionic. |
 | Accessibility traversal | [visit](src/linux/at.rs) walks the tree iteratively, rejecting cycles without a fixed node or depth cap. |
 
 Bionic uses its own project and permissions. Xvfb separates graphical input but shares the user's filesystem. Review sensitive material before sending it to a cloud model. Changes to desktop labels, editor behavior or the accessibility tree can break automation. The wrapper recognizes English and Spanish control labels.
