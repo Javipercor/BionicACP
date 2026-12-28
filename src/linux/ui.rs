@@ -155,6 +155,23 @@ fn shell_mode_dialog(nodes: &[Node]) -> Option<ActiveDialog> {
     }
     None
 }
+fn is_shell_approve_button(role: i32, name: &str) -> bool {
+    matches!(role, BUTTON | TOGGLE)
+        && matches!(
+            norm(name).as_str(),
+            "yes"
+                | "sí"
+                | "si"
+                | "allow once"
+                | "permitir una vez"
+                | "allow"
+                | "permitir"
+                | "approve"
+                | "aprobar"
+                | "run"
+                | "ejecutar"
+        )
+}
 fn shell_command_dialog(nodes: &[Node]) -> Option<ActiveDialog> {
     for (i, n) in nodes.iter().enumerate().rev() {
         if !matches!(n.role, SECTION | PANEL) || !n.has(SHOW) {
@@ -168,42 +185,40 @@ fn shell_command_dialog(nodes: &[Node]) -> Option<ActiveDialog> {
                     && b.has(SHOW)
                     && matches!(
                         norm(&b.name).as_str(),
-                        "cancel"
-                            | "cancelar"
-                            | "deny"
-                            | "rechazar"
-                            | "no tell the agent to do something else"
-                            | "no pedir al agente que haga otra cosa"
+                        "cancel" | "cancelar" | "deny" | "rechazar"
                     )
+            })
+            .or_else(|| {
+                children.iter().position(|b| {
+                    matches!(b.role, BUTTON | TOGGLE)
+                        && b.has(SHOW)
+                        && matches!(
+                            norm(&b.name).as_str(),
+                            "no tell the agent to do something else"
+                                | "no pedir al agente que haga otra cosa"
+                        )
+                })
             })
             .map(|j| i + 1 + j);
         let Some(cancel) = cancel else {
             continue;
         };
-        let summary = if n.name.is_empty() {
-            visible_text(children)
+        let body = visible_text(children);
+        let summary = if body.is_empty() {
+            n.name.clone()
         } else {
-            format!("{} {}", n.name, visible_text(children))
+            body
         };
-        if !shell_command_prompt(&summary) {
+        if !shell_command_prompt(&summary) && !shell_command_prompt(&n.name) {
             continue;
         }
-        let allow = children
+        let Some(allow) = children
             .iter()
-            .position(|b| {
-                matches!(b.role, BUTTON | TOGGLE)
-                    && b.has(SHOW)
-                    && matches!(
-                        norm(&b.name).as_str(),
-                        "allow once"
-                            | "permitir una vez"
-                            | "allow"
-                            | "permitir"
-                            | "approve"
-                            | "aprobar"
-                    )
-            })
-            .map(|j| i + 1 + j)?;
+            .position(|b| b.has(SHOW) && is_shell_approve_button(b.role, &b.name))
+            .map(|j| i + 1 + j)
+        else {
+            continue;
+        };
         let title: String = summary.trim().chars().take(320).collect();
         return Some(ActiveDialog {
             request: PermissionRequest {
@@ -909,6 +924,13 @@ mod tests {
         assert!(shell_command_prompt("Confirmar comando de shell: ls -la"));
         assert!(shell_command_prompt(
             "Bionic wants to run this command, which may be dangerous or destructive."
+        ));
+        assert!(is_shell_approve_button(TOGGLE, "Sí"));
+        assert!(is_shell_approve_button(TOGGLE, "Yes"));
+        assert!(is_shell_approve_button(BUTTON, "Allow once"));
+        assert!(!is_shell_approve_button(
+            TOGGLE,
+            "No, pedir al agente que haga otra cosa"
         ));
         assert!(!shell_mode_prompt("Allow LM Studio to edit this file?"));
     }
