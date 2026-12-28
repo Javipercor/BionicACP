@@ -40,9 +40,15 @@ Choose a model from the local catalog. Real requests may consume Bionic+ quota.
 printf 'Summarize this text:\nHello world\n' | "$B" ask
 ```
 
-## Read permissions
+## Permissions
 
-During an ACP turn, the wrapper forwards recognized Bionic file and folder read requests (English and Spanish dialogs) to the client through `session/request_permission`. Review the full path before approving. A rejection, client error or 90 seconds without a decision cancels the request. This deadline applies only to permission decisions. The standalone CLI declines these requests. Write, edit and delete prompts remain under manual review in Bionic Desktop.
+During an ACP turn, the wrapper forwards recognized English and Spanish Bionic permission prompts to the client through `session/request_permission`:
+
+- **File and folder read requests** (`read`): review the full path and allow or cancel.
+- **Shell access setup** (`execute`): choose **Auto Review (Recommended)**, **Manual Review**, **Don't allow shell commands**, or **Cancel request**.
+- **Shell command confirmations** (`execute`): review the command warning and approve once or cancel.
+
+A cancellation, client error or 90 seconds without a decision cancels the request in Bionic. This deadline applies only to permission decisions. The standalone CLI declines these requests. File write, edit and delete prompts remain under manual review in Bionic Desktop.
 
 ## Vision fallback
 
@@ -65,7 +71,7 @@ For an existing `acpRegistry_bionic` instance, close T3 and run `bash install.sh
 
 - `start` launches a persistent virtual display (isolated in a transient user systemd unit when available) or validates the existing session. `acp` also starts the virtual display automatically when needed. `status` reports its display and PID. `inspect` checks the editor and model selector.
 - `models` reads the cached cloud catalog from `~/.lmstudio/apps/bionic/.internal/ng-cloud-models.json`. A listing does not guarantee account access. `select --model "Kimi K3.1 Pro"` switches models without sending a prompt. ACP applies a requested model on the next prompt.
-- `ask` reads its argument or stdin. By default it starts a new chat. Use `--current` to continue the visible conversation. The wrapper pastes through the virtual clipboard, clears it after pasting and checks the draft before sending.
+- `ask` reads its argument or stdin. By default it starts a new chat. Use `--current` to continue the visible conversation. The wrapper pastes through the virtual clipboard, clears it after pasting, checks the draft before sending, and copies the assistant's Markdown reply via Bionic's Copy control (falling back to accessibility text if needed).
 - `last` looks for the latest marked response visible in the accessibility tree. Check it before retrying an interrupted request.
 - `stop` requests termination of the verified Bionic process and waits for it to exit. Review `$XDG_RUNTIME_DIR/bionic-virtual/rust.log` before sharing it.
 

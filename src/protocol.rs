@@ -43,13 +43,25 @@ pub struct Chat {
     pub new: bool,
     pub tag: Option<String>,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionOption {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionRequest {
+    pub title: String,
+    pub kind: String,
+    pub options: Vec<PermissionOption>,
+}
 pub trait Agent {
     fn ask(
         &mut self,
         chat: &mut Chat,
         prompt: &str,
         cancel: &AtomicBool,
-        permission: &dyn Fn(&str) -> bool,
+        permission: &dyn Fn(PermissionRequest) -> Option<String>,
     ) -> Result<String>;
 }
 fn emit(v: Value) -> Result<()> {
@@ -96,15 +108,20 @@ pub fn serve(mut agent: impl Agent + Send + 'static, models: Models, template: C
     let (jobs, queue) = mpsc::channel::<(Chat, String)>();
     let (done, results) = mpsc::channel();
     let stop = cancel.clone();
-    let (requests, permissions) = mpsc::channel::<(String, mpsc::Sender<bool>)>();
-    let mut approval: Option<(String, mpsc::Sender<bool>, std::time::Instant)> = None;
+    let (requests, permissions) =
+        mpsc::channel::<(PermissionRequest, mpsc::Sender<Option<String>>)>();
+    let mut approval: Option<(String, mpsc::Sender<Option<String>>, std::time::Instant)> = None;
     let mut sequence = 0u64;
 
     std::thread::spawn(move || {
         while let Ok((mut chat, s)) = queue.recv() {
-            let result = agent.ask(&mut chat, &s, &stop, &|title| {
+            let result = agent.ask(&mut chat, &s, &stop, &|req| {
                 let (answer, rx) = mpsc::channel();
-                requests.send((title.to_owned(), answer)).is_ok() && rx.recv().unwrap_or(false)
+                requests
+                    .send((req, answer))
+                    .ok()
+                    .and_then(|()| rx.recv().ok())
+                    .flatten()
             });
             if done.send((chat, result)).is_err() {
                 break;
@@ -114,15 +131,29 @@ pub fn serve(mut agent: impl Agent + Send + 'static, models: Models, template: C
     let mut pending: Option<(Value, String)> = None;
     loop {
         if let Some((id, sid)) = &pending {
-            if let Ok((title, answer)) = permissions.try_recv() {
+            if let Ok((req, answer)) = permissions.try_recv() {
                 sequence += 1;
                 let key = format!("permission-{prefix}-{sequence}");
-                emit(
-                    json!({"jsonrpc":"2.0","id":key,"method":"session/request_permission","params":{
-                        "sessionId":sid,"toolCall":{"toolCallId":key,"title":title,"kind":"read","status":"pending"},
-                        "options":[{"optionId":"deny","name":"Cancel request","kind":"reject_once"},{"optionId":"allow","name":"Allow in Bionic","kind":"allow_once"}]
-                    }}),
-                )?;
+                let options: Vec<_> = req
+                    .options
+                    .iter()
+                    .map(|o| json!({"optionId": o.id, "name": o.name, "kind": o.kind}))
+                    .collect();
+                emit(json!({
+                    "jsonrpc": "2.0",
+                    "id": key,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": key,
+                            "title": req.title,
+                            "kind": req.kind,
+                            "status": "pending"
+                        },
+                        "options": options
+                    }
+                }))?;
                 approval = Some((key, answer, std::time::Instant::now()));
             }
             if cancel.load(Ordering::Acquire)
@@ -179,11 +210,10 @@ pub fn serve(mut agent: impl Agent + Send + 'static, models: Models, template: C
             {
                 let (_, answer, _) = approval.take().unwrap();
                 let outcome = &q["result"]["outcome"];
-                let _ = answer.send(
-                    q.get("error").is_none()
-                        && outcome["outcome"] == "selected"
-                        && outcome["optionId"] == "allow",
-                );
+                let chosen = (q.get("error").is_none() && outcome["outcome"] == "selected")
+                    .then(|| outcome["optionId"].as_str().map(str::to_owned))
+                    .flatten();
+                let _ = answer.send(chosen);
             }
             continue;
         }
@@ -293,7 +323,7 @@ mod mock_acp {
             c: &mut Chat,
             s: &str,
             stop: &AtomicBool,
-            _: &dyn Fn(&str) -> bool,
+            _: &dyn Fn(PermissionRequest) -> Option<String>,
         ) -> Result<String> {
             if s == "wait" {
                 for _ in 0..100 {

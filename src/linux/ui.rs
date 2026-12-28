@@ -38,15 +38,198 @@ fn vision_prompt(name: &str) -> bool {
         || title.contains("select a model for the vision subagent")
         || title.contains("seleccionar un modelo para el subagente de visión")
 }
+struct ActiveDialog {
+    request: PermissionRequest,
+    targets: Vec<(String, usize)>,
+    cancel: usize,
+}
+fn opt(id: &str, name: &str, kind: &str) -> PermissionOption {
+    PermissionOption {
+        id: id.into(),
+        name: name.into(),
+        kind: kind.into(),
+    }
+}
 fn read_request(title: &str) -> bool {
     let title = norm(title);
     title.starts_with("allow lm studio to view this file or folder ")
         || title.starts_with("permitir que lm studio vea este archivo o carpeta ")
         || title.starts_with("permitir a lm studio ver este archivo o carpeta ")
 }
-fn permission_dialog(nodes: &[Node]) -> Result<Option<(String, usize, usize)>> {
+fn shell_mode_prompt(text: &str) -> bool {
+    let t = norm(text);
+    t.contains("do you want to allow agents to run shell commands")
+        || t.contains("your agent wants to run shell commands")
+        || t.contains("quieres permitir que los agentes ejecuten comandos de shell")
+        || t.contains("tu agente quiere ejecutar comandos de shell")
+}
+fn shell_command_prompt(text: &str) -> bool {
+    let t = norm(text);
+    t.contains("confirm shell command")
+        || t.contains("confirm potentially destructive shell command")
+        || t.contains("bionic wants to run this command")
+        || t.contains("bionic wants to run a command")
+        || t.contains("confirmar comando de shell")
+        || t.contains("bionic quiere ejecutar este comando")
+        || t.contains("bionic quiere ejecutar un comando")
+}
+fn visible_text(nodes: &[Node]) -> String {
+    nodes
+        .iter()
+        .filter(|n| n.role == STATIC && n.has(SHOW))
+        .map(|n| {
+            if n.name.is_empty() {
+                n.text().unwrap_or_default()
+            } else {
+                n.name.clone()
+            }
+        })
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+fn shell_mode_dialog(nodes: &[Node]) -> Option<ActiveDialog> {
+    // Scan in reverse so the innermost matching container wins.
+    for (i, n) in nodes.iter().enumerate().rev() {
+        if !matches!(n.role, SECTION | PANEL) || !n.has(SHOW) {
+            continue;
+        }
+        let children = &nodes[i + 1..n.end];
+        let cancel = children
+            .iter()
+            .position(|b| {
+                b.role == BUTTON
+                    && matches!(norm(&b.name).as_str(), "cancel" | "cancelar")
+                    && b.has(SHOW)
+            })
+            .map(|j| i + 1 + j);
+        let Some(cancel) = cancel else {
+            continue;
+        };
+        let summary = visible_text(children);
+        if !shell_mode_prompt(&summary) {
+            continue;
+        }
+        let find_btn = |pred: &dyn Fn(&str) -> bool| {
+            children
+                .iter()
+                .position(|b| b.role == BUTTON && b.has(SHOW) && pred(&norm(&b.name)))
+                .map(|j| i + 1 + j)
+        };
+        let auto =
+            find_btn(&|s| s.starts_with("auto review") || s.starts_with("revisión automática"));
+        let manual =
+            find_btn(&|s| s.starts_with("manual review") || s.starts_with("revisión manual"));
+        let no = find_btn(&|s| {
+            s.contains("do not allow the agent to use shell commands")
+                || s.contains("no permitir que el agente use comandos de shell")
+                || s.contains("don t allow shell commands")
+                || s.contains("no permitir comandos de shell")
+        });
+        let mut options = vec![opt("deny", "Cancel request", "reject_once")];
+        let mut targets = vec![];
+        if let Some(idx) = no {
+            options.push(opt("no", "Don't allow shell commands", "reject_always"));
+            targets.push(("no".into(), idx));
+        }
+        if let Some(idx) = manual {
+            options.push(opt("manual", "Manual Review", "allow_once"));
+            targets.push(("manual".into(), idx));
+        }
+        if let Some(idx) = auto {
+            options.push(opt("auto", "Auto Review (Recommended)", "allow_always"));
+            targets.push(("auto".into(), idx));
+        }
+        if targets.is_empty() {
+            continue;
+        }
+        return Some(ActiveDialog {
+            request: PermissionRequest {
+                title: "Allow Bionic agents to run shell commands?".into(),
+                kind: "execute".into(),
+                options,
+            },
+            targets,
+            cancel,
+        });
+    }
+    None
+}
+fn shell_command_dialog(nodes: &[Node]) -> Option<ActiveDialog> {
+    for (i, n) in nodes.iter().enumerate().rev() {
+        if !matches!(n.role, SECTION | PANEL) || !n.has(SHOW) {
+            continue;
+        }
+        let children = &nodes[i + 1..n.end];
+        let cancel = children
+            .iter()
+            .position(|b| {
+                b.role == BUTTON
+                    && b.has(SHOW)
+                    && matches!(
+                        norm(&b.name).as_str(),
+                        "cancel"
+                            | "cancelar"
+                            | "deny"
+                            | "rechazar"
+                            | "no tell the agent to do something else"
+                            | "no pedir al agente que haga otra cosa"
+                    )
+            })
+            .map(|j| i + 1 + j);
+        let Some(cancel) = cancel else {
+            continue;
+        };
+        let summary = if n.name.is_empty() {
+            visible_text(children)
+        } else {
+            format!("{} {}", n.name, visible_text(children))
+        };
+        if !shell_command_prompt(&summary) {
+            continue;
+        }
+        let allow = children
+            .iter()
+            .position(|b| {
+                matches!(b.role, BUTTON | TOGGLE)
+                    && b.has(SHOW)
+                    && matches!(
+                        norm(&b.name).as_str(),
+                        "allow once"
+                            | "permitir una vez"
+                            | "allow"
+                            | "permitir"
+                            | "approve"
+                            | "aprobar"
+                    )
+            })
+            .map(|j| i + 1 + j)?;
+        let title: String = summary.trim().chars().take(320).collect();
+        return Some(ActiveDialog {
+            request: PermissionRequest {
+                title,
+                kind: "execute".into(),
+                options: vec![
+                    opt("deny", "Cancel request", "reject_once"),
+                    opt("allow", "Approve in Bionic", "allow_once"),
+                ],
+            },
+            targets: vec![("allow".into(), allow)],
+            cancel,
+        });
+    }
+    None
+}
+fn permission_dialog(nodes: &[Node]) -> Result<Option<ActiveDialog>> {
+    if let Some(d) = shell_mode_dialog(nodes) {
+        return Ok(Some(d));
+    }
+    if let Some(d) = shell_command_dialog(nodes) {
+        return Ok(Some(d));
+    }
     for (i, n) in nodes.iter().enumerate() {
-        if n.role != 39 || n.name.is_empty() || !n.has(SHOW) {
+        if n.role != PANEL || n.name.is_empty() || !n.has(SHOW) {
             continue;
         }
         let children = &nodes[i + 1..n.end];
@@ -69,7 +252,18 @@ fn permission_dialog(nodes: &[Node]) -> Result<Option<(String, usize, usize)>> {
         }
         let allow = button(TOGGLE, &["allow", "permitir"])
             .context("Cannot identify the Bionic permission control")?;
-        return Ok(Some((n.name.clone(), allow, cancel)));
+        return Ok(Some(ActiveDialog {
+            request: PermissionRequest {
+                title: n.name.clone(),
+                kind: "read".into(),
+                options: vec![
+                    opt("deny", "Cancel request", "reject_once"),
+                    opt("allow", "Allow in Bionic", "allow_once"),
+                ],
+            },
+            targets: vec![("allow".into(), allow)],
+            cancel,
+        }));
     }
     Ok(None)
 }
@@ -380,7 +574,7 @@ impl Agent for Desktop {
         chat: &mut Chat,
         prompt: &str,
         cancel: &AtomicBool,
-        permission: &dyn Fn(&str) -> bool,
+        permission: &dyn Fn(PermissionRequest) -> Option<String>,
     ) -> Result<String> {
         validate(prompt)?;
         let _guard = lock("acp-bionic-bridge.lock")?;
@@ -395,7 +589,9 @@ impl Agent for Desktop {
         check_dialog(&t)?;
         same_chat(&t, chat)?;
         if chat.new {
-            clean_editor(&t)?;
+            if editor(&t).is_ok() {
+                clean_editor(&t)?;
+            }
             let new = one(
                 t.iter().filter(|n| {
                     matches!(n.role, BUTTON | MENU_ITEM)
@@ -467,25 +663,34 @@ impl Agent for Desktop {
             check_cancel()?;
             let snapshot = tree(pid)?;
             check_dialog(&snapshot)?;
-            if let Some((title, _, _)) = permission_dialog(&snapshot)? {
-                let approved = permission(&title);
+            if let Some(dialog) = permission_dialog(&snapshot)? {
+                let choice = permission(dialog.request.clone());
                 let current = tree(self.check()?)?;
-                let (shown, allow, deny) =
-                    permission_dialog(&current)?.context("Permission dialog closed")?;
+                let shown = permission_dialog(&current)?.context("Permission dialog closed")?;
                 ensure!(
-                    shown == title,
+                    shown.request.title == dialog.request.title,
                     "Bionic permission request changed. Nothing approved"
                 );
-                let approved = approved && !cancel.load(Ordering::Acquire);
-                current[if approved { allow } else { deny }].click(pid)?;
+                let chosen = choice.filter(|id| id != "deny" && !cancel.load(Ordering::Acquire));
+                let target = chosen.as_deref().and_then(|id| {
+                    shown
+                        .targets
+                        .iter()
+                        .find(|(k, _)| k == id)
+                        .map(|(_, idx)| *idx)
+                });
+                current[target.unwrap_or(shown.cancel)].click(pid)?;
                 wait(500);
-                if !approved {
+                if target.is_none() {
                     chat.tag = None;
                     chat.new = true;
+                    bail!(
+                        "Bionic permission request was not approved or expired. Start a new chat to retry."
+                    );
                 }
-                ensure!(approved,"Bionic read access was not approved or the permission request expired. Start a new chat to retry.");
                 ensure!(
-                    !permission_dialog(&tree(pid)?)?.is_some_and(|(name, _, _)| name == title),
+                    !permission_dialog(&tree(pid)?)?
+                        .is_some_and(|next| next.request.title == dialog.request.title),
                     "Bionic did not accept the permission decision"
                 );
                 continue;
@@ -537,6 +742,17 @@ mod tests {
         assert!(!read_request(
             "¿Permitir que LM Studio vea, cree, edite y elimine archivos en esta carpeta: /tmp?"
         ));
+        assert!(shell_mode_prompt(
+            "Tu agente quiere ejecutar comandos de shell. ¿Quieres permitir que los agentes ejecuten comandos de shell?"
+        ));
+        assert!(shell_mode_prompt(
+            "Your agent wants to run shell commands. Do you want to allow agents to run shell commands?"
+        ));
+        assert!(shell_command_prompt("Confirmar comando de shell: ls -la"));
+        assert!(shell_command_prompt(
+            "Bionic wants to run this command, which may be dangerous or destructive."
+        ));
+        assert!(!shell_mode_prompt("Allow LM Studio to edit this file?"));
     }
     #[test]
     fn vision_dialog_titles() {

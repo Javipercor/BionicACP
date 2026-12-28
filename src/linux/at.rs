@@ -77,6 +77,8 @@ pub fn wait(ms: u64) {
         sleep(Duration::from_millis(12))
     }
 }
+pub const PANEL: i32 = 39;
+pub const SECTION: i32 = 85;
 pub const ENTRY: i32 = 79;
 pub const ARTICLE: i32 = 109;
 pub const STATIC: i32 = 116;

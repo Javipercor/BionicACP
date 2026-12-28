@@ -477,7 +477,7 @@ pub fn run(args: Args) -> Result<()> {
                         &mut chat,
                         &sanitize(&text),
                         &AtomicBool::new(false),
-                        &|_| false,
+                        &|_| None,
                     )?;
                     println!(
                         "{}",
