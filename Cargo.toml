@@ -1,0 +1,15 @@
+[package]
+name = "acp-bionic-bridge"
+version = "0.1.0"
+description = "Unofficial local ACP wrapper around Bionic Desktop for Linux"
+license = "MIT"
+edition = "2021"
+rust-version = "1.90"
+
+[dependencies]
+anyhow="1"
+clap={version="4",features=["derive"]}
+
+serde_json={version="1"}
+arboard={version="3",default-features=false}
+libc={version="0.2"}
