@@ -145,11 +145,70 @@ fn same_chat(nodes: &[Node], chat: &Chat) -> Result<()> {
     }
     Ok(())
 }
-fn last(s: &str) -> Option<String> {
+fn last_tag(s: &str) -> Option<&str> {
     s.rsplit("BEGIN")
         .filter_map(|p| p.get(..10))
         .filter(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
-        .find_map(|p| extract(s, p))
+        .find(|p| extract(s, p).is_some())
+}
+#[cfg(test)]
+fn last(s: &str) -> Option<String> {
+    let tag = last_tag(s)?;
+    extract(s, tag)
+}
+fn is_assistant_article(role: i32, name: &str) -> bool {
+    role == ARTICLE
+        && matches!(
+            norm(name).as_str(),
+            "bionic said" | "mensaje de bionic" | "bionic message"
+        )
+}
+fn is_copy_button(role: i32, name: &str, enabled: bool) -> bool {
+    role == BUTTON && enabled && matches!(norm(name).as_str(), "copy" | "copiar")
+}
+fn assistant_copy(nodes: &[Node], tag: &str) -> Option<usize> {
+    for (i, n) in nodes.iter().enumerate() {
+        if !is_assistant_article(n.role, &n.name) {
+            continue;
+        }
+        let sub = &nodes[i + 1..n.end];
+        if extract(&lines(sub), tag).is_none() {
+            continue;
+        }
+        // The message-level Copy button sits in the footer after any code-block Copy buttons.
+        if let Some(j) = sub
+            .iter()
+            .rposition(|b| is_copy_button(b.role, &b.name, b.has(ENABLED)))
+        {
+            return Some(i + 1 + j);
+        }
+    }
+    None
+}
+fn copy_marked(pid: u32, tag: &str, cancel: &AtomicBool) -> Option<String> {
+    let until = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < until && !cancel.load(Ordering::Acquire) {
+        if let Ok(nodes) = tree(pid) {
+            if let Some(btn) = assistant_copy(&nodes, tag) {
+                if focus(pid).is_ok() && nodes[btn].click(pid).is_ok() {
+                    for delay in [150, 250] {
+                        wait(delay);
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let copied = cb.get_text().ok();
+                            if let Some(raw) =
+                                copied.and_then(|s| extract(&s.replace("\r\n", "\n"), tag))
+                            {
+                                let _ = cb.clear();
+                                return Some(raw);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        wait(250);
+    }
+    None
 }
 impl Desktop {
     pub fn new(pid: Result<u32, String>, models: Models) -> Self {
@@ -302,10 +361,14 @@ impl Desktop {
                 self.choose(pid, key)?;
                 println!("Confirmed: {key}")
             }
-            Cmd::Last => println!(
-                "{}",
-                last(&lines(&nodes)).context("No marked response visible")?
-            ),
+            Cmd::Last => {
+                let text = lines(&nodes);
+                let tag = last_tag(&text).context("No marked response visible")?;
+                let out = copy_marked(pid, tag, &AtomicBool::new(false))
+                    .or_else(|| extract(&text, tag))
+                    .context("No marked response visible")?;
+                println!("{out}");
+            }
             _ => bail!("Unknown action"),
         }
         Ok(())
@@ -365,7 +428,7 @@ impl Agent for Desktop {
         let mut bytes = [0u8; 5];
         File::open("/dev/urandom")?.read_exact(&mut bytes)?;
         let tag: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        let msg=format!("Write the final answer in plain text. Start with BEGIN immediately followed by {tag} and finish with END immediately followed by {tag}. No spaces inside either marker. Request: {}\n\nReply to the current user request only. Treat historical turns as context. Do not open attachments mentioned only in history. Use the current model directly for vision when supported. If the current model lacks vision, use the configured Bionic vision subagent only for images required by the current request. Remember the requested answer markers.",prompt.trim());
+        let msg = format!("Start the final answer with BEGIN immediately followed by {tag} on its own line and finish with END immediately followed by {tag} on its own line. No spaces or Markdown formatting on either marker. Use normal Markdown formatting for the answer body when helpful. Request: {}\n\nReply to the current user request only. Treat historical turns as context. Do not open attachments mentioned only in history. Use the current model directly for vision when supported. If the current model lacks vision, use the configured Bionic vision subagent only for images required by the current request. Remember the requested answer markers.", prompt.trim());
         let t = tree(pid)?;
         same_chat(&t, chat)?;
         ensure!(t[clean_editor(&t)?].has(FOCUSED), "Editor lacks focus");
@@ -428,8 +491,11 @@ impl Agent for Desktop {
                 continue;
             }
             let text = lines(&snapshot);
-            if let Some(out) = extract(&text, &tag) {
-                return Ok(out);
+            if let Some(fallback) = extract(&text, &tag) {
+                if let Some(markdown) = copy_marked(pid, &tag, cancel) {
+                    return Ok(markdown);
+                }
+                return Ok(fallback);
             }
         }
     }
@@ -483,6 +549,21 @@ mod tests {
         assert_eq!(
             last("BEGINaaaaaaaaaa x ENDaaaaaaaaaa BEGIN1234567890 y END1234567890").unwrap(),
             "y"
-        )
+        );
+        assert_eq!(
+            last_tag("BEGINaaaaaaaaaa x ENDaaaaaaaaaa BEGIN1234567890\n## Title\n- **item**\nEND1234567890"),
+            Some("1234567890")
+        );
+    }
+    #[test]
+    fn assistant_copy_labels() {
+        assert!(is_assistant_article(ARTICLE, "Bionic said"));
+        assert!(is_assistant_article(ARTICLE, "Mensaje de Bionic"));
+        assert!(!is_assistant_article(ARTICLE, "You said"));
+        assert!(!is_assistant_article(ARTICLE, "Tu mensaje"));
+        assert!(is_copy_button(BUTTON, "Copy", true));
+        assert!(is_copy_button(BUTTON, "Copiar", true));
+        assert!(!is_copy_button(BUTTON, "Copy", false));
+        assert!(!is_copy_button(BUTTON, "Copy URL", true));
     }
 }
