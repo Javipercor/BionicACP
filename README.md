@@ -95,7 +95,7 @@ These constraints come from controlling one visible editor through AT-SPI. They 
 
 | Behavior | Source and scope |
 | --- | --- |
-| Multiple ACP sessions per process | [serve](src/protocol.rs) keeps separate model choices, reply fingerprints and tab titles, switching tabs automatically when needed. Only one turn can run at a time. Only the first session can use `--current`. Session loading is disabled. The client working directory is ignored. |
+| Multiple ACP sessions per process | [serve](src/protocol.rs) keeps separate model choices, reply fingerprints and tab titles (persisted privately in `$XDG_RUNTIME_DIR/bionic-virtual/sessions.json` for `session/load` across provider restarts), switching tabs automatically when needed. Only one turn can run at a time. Only the first session can use `--current`. The client working directory is ignored. |
 | One cooperating desktop operation at a time | [lock and run](src/linux.rs) and [Desktop::ask and utility](src/linux/ui.rs) use a nonblocking `acp-bionic-bridge.lock` in the runtime directory, normally per user. Contending operations fail immediately. Startup uses a separate lock. |
 | One text update per successful turn | [Desktop::ask](src/linux/ui.rs) waits until a new assistant message finishes (Interrupt gone, editor editable, footer Copy/Fork controls stable across two polls) and copies its Markdown via Bionic's Copy control, falling back to accessibility text if needed. Cancellation clicks Cancel/Interrupt in Bionic. |
 | Accessibility traversal | [visit](src/linux/at.rs) walks the tree iteratively, rejecting cycles without a fixed node or depth cap. |

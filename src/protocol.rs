@@ -89,7 +89,70 @@ fn text(p: &Value) -> Result<String> {
     validate(&s)?;
     Ok(s)
 }
-pub fn serve(mut agent: impl Agent + Send + 'static, models: Models, template: Chat) -> Result<()> {
+fn load_sessions(path: Option<&std::path::Path>) -> std::collections::HashMap<String, Chat> {
+    let mut out = std::collections::HashMap::new();
+    let Some(path) = path else {
+        return out;
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return out;
+    };
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
+        return out;
+    };
+    for (k, v) in map {
+        let Some(model) = v["model"].as_str() else {
+            continue;
+        };
+        out.insert(
+            k,
+            Chat {
+                model: model.to_owned(),
+                new: v["new"].as_bool().unwrap_or(true),
+                tag: v["tag"].as_str().map(str::to_owned),
+                title: v["title"].as_str().map(str::to_owned),
+            },
+        );
+    }
+    out
+}
+fn save_sessions(
+    path: Option<&std::path::Path>,
+    sessions: &std::collections::HashMap<String, Chat>,
+) {
+    let Some(path) = path else {
+        return;
+    };
+    let mut map = serde_json::Map::new();
+    for (k, c) in sessions {
+        map.insert(
+            k.clone(),
+            json!({
+                "model": c.model,
+                "new": c.new,
+                "tag": c.tag,
+                "title": c.title,
+            }),
+        );
+    }
+    if let Ok(bytes) = serde_json::to_vec(&Value::Object(map)) {
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+pub fn serve(
+    mut agent: impl Agent + Send + 'static,
+    models: Models,
+    template: Chat,
+    store: Option<std::path::PathBuf>,
+) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(Result::ok) {
@@ -105,7 +168,8 @@ pub fn serve(mut agent: impl Agent + Send + 'static, models: Models, template: C
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos()
     );
-    let mut sessions = std::collections::HashMap::<String, Chat>::new();
+    let mut sessions = load_sessions(store.as_deref());
+    let mut created = 0u64;
     let cancel = Arc::new(AtomicBool::new(false));
     let (jobs, queue) = mpsc::channel::<(Chat, String)>();
     let (done, results) = mpsc::channel();
@@ -168,6 +232,7 @@ pub fn serve(mut agent: impl Agent + Send + 'static, models: Models, template: C
             match results.try_recv() {
                 Ok((chat, result)) => {
                     sessions.insert(sid.clone(), chat);
+                    save_sessions(store.as_deref(), &sessions);
                     if cancel.load(Ordering::Acquire) {
                         reply(id, json!({"stopReason":"cancelled"}))?
                     } else {
@@ -231,16 +296,18 @@ pub fn serve(mut agent: impl Agent + Send + 'static, models: Models, template: C
         match m {
             "initialize" => reply(
                 id,
-                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{}},"agentInfo":{"name":"acp-bionic-bridge","version":env!("CARGO_PKG_VERSION")},"authMethods":[]}),
+                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{}},"agentInfo":{"name":"acp-bionic-bridge","version":env!("CARGO_PKG_VERSION")},"authMethods":[]}),
             )?,
             "session/new" => {
                 // T3 may supply MCP servers automatically. Desktop owns its tools.
                 // Never execute or forward client-provided server definitions.
-                let sid = format!("{prefix}-{}", sessions.len() + 1);
+                created += 1;
+                let sid = format!("{prefix}-{created}");
                 let mut chat = template.clone();
                 // Only the first session can explicitly adopt the visible chat.
-                chat.new |= !sessions.is_empty();
+                chat.new |= created > 1;
                 sessions.insert(sid.clone(), chat);
+                save_sessions(store.as_deref(), &sessions);
                 let list: Vec<_> = models
                     .iter()
                     .map(|(k, n)| json!({"modelId":k,"name":n}))
@@ -248,6 +315,36 @@ pub fn serve(mut agent: impl Agent + Send + 'static, models: Models, template: C
                 reply(
                     id,
                     json!({"sessionId":sid,"models":{"currentModelId":template.model,"availableModels":list}}),
+                )?
+            }
+            "session/load" => {
+                if sid.is_empty() {
+                    error(id, -32602, "Missing sessionId")?;
+                    continue;
+                }
+                if !sessions.contains_key(sid) {
+                    let disk = load_sessions(store.as_deref());
+                    let mut chat = disk.get(sid).cloned().unwrap_or_else(|| {
+                        let mut fresh = template.clone();
+                        fresh.new = true;
+                        fresh.tag = None;
+                        fresh.title = None;
+                        fresh
+                    });
+                    if resolve(&models, &chat.model).is_err() {
+                        chat.model = template.model.clone();
+                    }
+                    sessions.insert(sid.to_owned(), chat);
+                    save_sessions(store.as_deref(), &sessions);
+                }
+                let current = sessions[sid].model.clone();
+                let list: Vec<_> = models
+                    .iter()
+                    .map(|(k, n)| json!({"modelId":k,"name":n}))
+                    .collect();
+                reply(
+                    id,
+                    json!({"models":{"currentModelId":current,"availableModels":list}}),
                 )?
             }
             "session/set_model" | "session/prompt"
@@ -258,6 +355,7 @@ pub fn serve(mut agent: impl Agent + Send + 'static, models: Models, template: C
             "session/set_model" => match resolve(&models, p["modelId"].as_str().unwrap_or("")) {
                 Ok(k) => {
                     sessions.get_mut(sid).unwrap().model = k;
+                    save_sessions(store.as_deref(), &sessions);
                     reply(id, json!({}))?
                 }
                 Err(e) => error(id, -32602, &e.to_string())?,
@@ -353,6 +451,7 @@ mod mock_acp {
                     tag: None,
                     title: None,
                 },
+                None,
             )
             .unwrap();
             return;

@@ -464,7 +464,8 @@ pub fn run(args: Args) -> Result<()> {
                 connect()
             };
             let desktop = ui::Desktop::new(pid.map_err(|e| format!("{e:#}")), models.clone());
-            serve(desktop, models, chat)
+            let store = root().ok().map(|d| d.join("sessions.json"));
+            serve(desktop, models, chat, store)
         }
         other => {
             let mut desk = ui::Desktop::new(Ok(connect()?), models);
