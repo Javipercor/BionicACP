@@ -131,11 +131,13 @@ jobs:
           else
             notes="$(mktemp)"
             cat > "$notes" <<EOF
-          > **Unofficial community wrapper:** \`acp-bionic-bridge\` is an independent, experimental Agent Client Protocol (ACP) wrapper around Bionic Desktop for Linux. It is **not** an official LM Studio or Bionic product, and is not affiliated with, endorsed by, or supported by LM Studio.
+          > **Unofficial community wrapper:** \`acp-bionic-bridge\` is an independent, experimental Agent Client Protocol (ACP) wrapper around Bionic Desktop for Linux. It is **not** an official LM Studio or Bionic product, and is not affiliated with, endorsed by, or supported by LM Studio / Element Labs, Inc.
+          >
+          > Intended strictly for personal, interactive single-user use against your own local Bionic Desktop installation and account. Review and comply with the [LM Studio App Terms](https://lmstudio.ai/app-terms) and [Hub Terms](https://lmstudio.ai/hub-terms) at your own risk. If Element Labs, Inc. requests modification or removal, please open an issue or contact the maintainer.
 
           ## Installation
 
-          1. Install [Bionic Desktop 1.2.9 build 2 for Linux x86_64 (.deb)](https://bionic-installers.lmstudio.ai/linux/x64/1.2.9-2/Bionic-1.2.9-2-x64.deb).
+          1. Install Bionic Desktop from the official download page ([bionic.com](https://bionic.com/) / [lmstudio.ai](https://lmstudio.ai/download)) (tested with \`lmstudio-bionic 1.2.9+2\` on Ubuntu Linux x86_64).
           2. Download \`acp-bionic-bridge-${VERSION}-linux-x86_64.tar.gz\` and \`SHA256SUMS\`, verify the checksum, extract, and run \`bash install.sh\`.
           3. Follow the [setup guide](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/README.md).
 

@@ -2,7 +2,9 @@
 
 Unofficial local [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) wrapper for using Bionic Desktop from external clients such as T3 Code on Linux.
 
-> **Unofficial community project:** `acp-bionic-bridge` is an independent, experimental wrapper I built to invoke Bionic Desktop from outside its GUI (for example, inside a T3 Code thread). It is **not** an official LM Studio or Bionic product, and is not affiliated with, endorsed by, or supported by LM Studio.
+> **Unofficial community project:** `acp-bionic-bridge` is an independent, experimental wrapper I built to invoke Bionic Desktop from outside its GUI (for example, inside a T3 Code thread). It is **not** an official LM Studio or Bionic product, and is not affiliated with, endorsed by, or supported by LM Studio / Element Labs, Inc.
+>
+> **Use & Terms notice:** This project is intended strictly for personal, interactive single-user use against your own local Bionic Desktop installation and account — not for bulk automation, credential sharing, reselling, or multi-user proxying. You are solely responsible for reviewing and complying with the [LM Studio Desktop App Terms of Service](https://lmstudio.ai/app-terms) and [LM Studio Hub Terms of Use](https://lmstudio.ai/hub-terms); use is entirely at your own risk (including UI breakage or account restrictions). If Element Labs, Inc. requests modification or removal of this repository, please open an issue or contact the maintainer and it will be addressed promptly.
 
 T3 Code (or any ACP client) launches this Rust binary as a local ACP provider over stdio. The bridge sends text to Bionic Desktop through AT-SPI on a private Xvfb display and returns the reply to the client.
 
@@ -10,7 +12,7 @@ T3 Code (or any ACP client) launches this Rust binary as a local ACP provider ov
 
 ## Prerequisites
 
-- **Install [Bionic Desktop 1.2.9 build 2 for Linux x86_64 (.deb)](https://bionic-installers.lmstudio.ai/linux/x64/1.2.9-2/Bionic-1.2.9-2-x64.deb) first.** The reference version for `acp-bionic-bridge` 0.1.0 is **`lmstudio-bionic 1.2.9+2`** on Ubuntu Linux x86_64. The wrapper requires an executable at `/usr/bin/bionic`. Other versions may expose different accessibility controls.
+- **Install Bionic Desktop from the official download page ([bionic.com](https://bionic.com/) / [lmstudio.ai](https://lmstudio.ai/download)) first.** The tested reference version for `acp-bionic-bridge` 0.1.0 is **`lmstudio-bionic 1.2.9+2`** on Ubuntu Linux x86_64. The wrapper requires an executable at `/usr/bin/bionic`. Other versions may expose different accessibility controls.
 - Sign in to Bionic using the same unprivileged Linux account as your ACP client. Quit Bionic completely before starting a new virtual display, or reuse an existing compatible virtual session.
 - Install Xvfb, xauth, xdotool, dbus-daemon, at-spi2-core, libatspi2.0-0 and procps. The optional T3 and vision setup flags also require jq.
 
