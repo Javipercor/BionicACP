@@ -1,0 +1,161 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and upload (e.g. v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish Linux x86_64 release
+    runs-on: ubuntu-22.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Resolve tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v[0-9]*) ;;
+            *)
+              echo "Tag must start with v followed by a version number: $TAG" >&2
+              exit 1
+              ;;
+          esac
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Verify tag matches Cargo.toml
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          CARGO_VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [ "$CARGO_VERSION" != "$VERSION" ]; then
+            echo "Tag version ($VERSION) does not match Cargo.toml ($CARGO_VERSION)" >&2
+            exit 1
+          fi
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libatspi2.0-dev libglib2.0-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting and run tests
+        run: |
+          cargo fmt --check
+          cargo test --locked --release
+
+      - name: Build release binary
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$GITHUB_WORKSPACE=/src"
+          cargo build --locked --release
+          ./target/release/acp-bionic-bridge --version | grep -Fx "acp-bionic-bridge $VERSION"
+          ! strings target/release/acp-bionic-bridge | grep -E '/home/|/work/'
+
+      - name: Package tarball and checksums
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          stage="$(mktemp -d)"
+          pkg="$stage/acp-bionic-bridge"
+          mkdir -p "$pkg/bin" "$pkg/src/linux" "$pkg/tests" dist
+
+          cp .gitignore Cargo.lock Cargo.toml README.md LICENSE install.sh "$pkg/"
+          cp src/main.rs src/linux.rs src/protocol.rs "$pkg/src/"
+          cp src/linux/at.rs src/linux/ui.rs "$pkg/src/linux/"
+          cp tests/acp.rs "$pkg/tests/"
+          install -m755 target/release/acp-bionic-bridge "$pkg/bin/acp-bionic-bridge"
+
+          (
+            cd "$pkg"
+            sha256sum \
+              .gitignore Cargo.lock Cargo.toml README.md LICENSE \
+              bin/acp-bionic-bridge install.sh \
+              src/linux.rs src/main.rs src/protocol.rs src/linux/at.rs src/linux/ui.rs \
+              tests/acp.rs > SHA256SUMS
+            sha256sum --check SHA256SUMS
+          )
+
+          cp target/release/acp-bionic-bridge dist/acp-bionic-bridge-linux-x86_64
+          tar --owner=0 --group=0 -C "$stage" -czf "dist/acp-bionic-bridge-${VERSION}-linux-x86_64.tar.gz" acp-bionic-bridge
+
+          (
+            cd dist
+            sha256sum \
+              acp-bionic-bridge-linux-x86_64 \
+              "acp-bionic-bridge-${VERSION}-linux-x86_64.tar.gz" > SHA256SUMS
+            sha256sum --check SHA256SUMS
+          )
+
+          rm -rf "$stage"
+
+      - name: Publish GitHub Release
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist/acp-bionic-bridge-linux-x86_64 \
+              "dist/acp-bionic-bridge-${VERSION}-linux-x86_64.tar.gz" \
+              dist/SHA256SUMS \
+              --clobber
+          else
+            notes="$(mktemp)"
+            cat > "$notes" <<EOF
+          > **Unofficial community wrapper:** \`acp-bionic-bridge\` is an independent, experimental Agent Client Protocol (ACP) wrapper around Bionic Desktop for Linux. It is **not** an official LM Studio or Bionic product, and is not affiliated with, endorsed by, or supported by LM Studio.
+
+          ## Installation
+
+          1. Install [Bionic Desktop 1.2.9 build 2 for Linux x86_64 (.deb)](https://bionic-installers.lmstudio.ai/linux/x64/1.2.9-2/Bionic-1.2.9-2-x64.deb).
+          2. Download \`acp-bionic-bridge-${VERSION}-linux-x86_64.tar.gz\` and \`SHA256SUMS\`, verify the checksum, extract, and run \`bash install.sh\`.
+          3. Follow the [setup guide](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/README.md).
+
+          To upgrade an existing installation, stop the provider, download \`acp-bionic-bridge-linux-x86_64\` and \`SHA256SUMS\`, then run:
+
+          \`\`\`bash
+          sha256sum --check --ignore-missing SHA256SUMS &&
+          install -Dm755 acp-bionic-bridge-linux-x86_64 "\$HOME/.local/bin/acp-bionic-bridge"
+          \`\`\`
+          EOF
+            generated="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="$TAG" --jq .body 2>/dev/null || true)"
+            if [ -n "$generated" ]; then
+              printf '\n%s\n' "$generated" >> "$notes"
+            fi
+            gh release create "$TAG" \
+              dist/acp-bionic-bridge-linux-x86_64 \
+              "dist/acp-bionic-bridge-${VERSION}-linux-x86_64.tar.gz" \
+              dist/SHA256SUMS \
+              --title "acp-bionic-bridge $VERSION" \
+              --notes-file "$notes" \
+              --latest
+            rm -f "$notes"
+          fi

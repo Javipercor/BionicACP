@@ -107,6 +107,8 @@ To replace an installed executable from source, stop the provider first and run 
 
 Tests cover model matching, marker extraction, large text prompts, prompt sanitization, English/Spanish read permission titles, ACP session handling, simulated cancellation and operation without a desktop session. They do not measure live desktop timing, model capacity or account quotas.
 
+GitHub Actions runs formatting, tests and release build verification on every push and pull request to `main` (`.github/workflows/ci.yml`). Pushing a tag matching `v*` (or running `.github/workflows/release.yml` manually) builds and publishes the Linux x86_64 binary, tarball and `SHA256SUMS` automatically.
+
 ## License
 
 [MIT](LICENSE) © 2026 Javipercor.
