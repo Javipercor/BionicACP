@@ -1,6 +1,6 @@
 [package]
 name = "acp-bionic-bridge"
-version = "0.1.1"
+version = "0.1.2"
 description = "Unofficial local ACP wrapper around Bionic Desktop for Linux"
 license = "MIT"
 edition = "2021"
